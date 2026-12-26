@@ -1,0 +1,291 @@
+//! NDJSON worker wire framing, bounded line reading, and bounded event ring buffer (`CS-37`).
+
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+
+use crate::{error::FridaError, types::FridaMessageRecord};
+
+/// Outbound JSON-RPC request frame sent to the Frida stdio worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerRequestFrame {
+    pub id: String,
+    pub op: String,
+    #[serde(flatten)]
+    pub params: serde_json::Map<String, serde_json::Value>,
+}
+
+impl WorkerRequestFrame {
+    /// Build a new NDJSON request frame from an operation name and JSON object parameters.
+    pub fn new(
+        id: impl Into<String>,
+        op: impl Into<String>,
+        params: serde_json::Value,
+    ) -> Result<Self, FridaError> {
+        let map = match params {
+            serde_json::Value::Null => serde_json::Map::new(),
+            serde_json::Value::Object(map) => map,
+            other => {
+                return Err(FridaError::WorkerProtocol(format!(
+                    "worker request parameters must be a JSON object, got {other}"
+                )));
+            }
+        };
+        Ok(Self {
+            id: id.into(),
+            op: op.into(),
+            params: map,
+        })
+    }
+
+    /// Encode this frame as a single newline-terminated JSON line.
+    pub fn encode_ndjson_line(&self) -> Result<Vec<u8>, FridaError> {
+        let mut bytes = serde_json::to_vec(self).map_err(|error| {
+            FridaError::WorkerProtocol(format!("failed serializing worker request: {error}"))
+        })?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+}
+
+/// Decoded inbound frame emitted by the Frida stdio worker.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkerInboundFrame {
+    /// Response correlated to an in-flight request `id`.
+    Response {
+        id: String,
+        ok: bool,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+    },
+    /// Asynchronous event pushed by the worker (`message`, `detached`, `output`).
+    Event {
+        event: String,
+        record: Option<FridaMessageRecord>,
+    },
+    /// Non-JSON or id-less worker diagnostic line safely ignored by the reader loop.
+    Noise,
+}
+
+/// Parse one NDJSON line emitted by the Frida worker.
+pub fn parse_worker_frame(line: &str) -> WorkerInboundFrame {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return WorkerInboundFrame::Noise;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return WorkerInboundFrame::Noise;
+    };
+    let Some(obj) = value.as_object() else {
+        return WorkerInboundFrame::Noise;
+    };
+    if let Some(event_name) = obj.get("event").and_then(serde_json::Value::as_str) {
+        let record = obj
+            .get("record")
+            .and_then(|raw| serde_json::from_value::<FridaMessageRecord>(raw.clone()).ok());
+        return WorkerInboundFrame::Event {
+            event: event_name.to_owned(),
+            record,
+        };
+    }
+    let Some(id) = obj.get("id").and_then(serde_json::Value::as_str) else {
+        return WorkerInboundFrame::Noise;
+    };
+    let ok = obj
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let result = obj.get("result").cloned();
+    let error = obj
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    WorkerInboundFrame::Response {
+        id: id.to_owned(),
+        ok,
+        result,
+        error,
+    }
+}
+
+/// Read a single newline-delimited UTF-8 frame while enforcing `max_bytes` BEFORE unbounded
+/// allocation (`CS-37`). Returns `Ok(None)` cleanly on EOF.
+pub async fn read_bounded_ndjson_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, FridaError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(|error| {
+            FridaError::TransportClosed(format!("failed reading worker stdout: {error}"))
+        })?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(newline_pos) = available.iter().position(|byte| *byte == b'\n') {
+            let chunk_len = newline_pos;
+            let next_len = line.len().checked_add(chunk_len).ok_or_else(|| {
+                FridaError::LimitExceeded("worker frame length overflow".to_owned())
+            })?;
+            if next_len > max_bytes {
+                return Err(FridaError::LimitExceeded(format!(
+                    "frida worker response frame exceeded {max_bytes} byte cap"
+                )));
+            }
+            if let Some(chunk) = available.get(..chunk_len) {
+                line.extend_from_slice(chunk);
+            }
+            reader.consume(newline_pos.saturating_add(1));
+            break;
+        }
+        let chunk_len = available.len();
+        let next_len = line
+            .len()
+            .checked_add(chunk_len)
+            .ok_or_else(|| FridaError::LimitExceeded("worker frame length overflow".to_owned()))?;
+        if next_len > max_bytes {
+            return Err(FridaError::LimitExceeded(format!(
+                "frida worker response frame exceeded {max_bytes} byte cap"
+            )));
+        }
+        line.extend_from_slice(available);
+        reader.consume(chunk_len);
+    }
+
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8(line).map(Some).map_err(|error| {
+        FridaError::WorkerProtocol(format!("worker emitted non-UTF-8 frame: {error}"))
+    })
+}
+
+/// Bounded host-side ring buffer tracking asynchronous worker events (`CS-37`).
+#[derive(Debug, Clone)]
+pub struct BoundedEventRing {
+    max_messages: usize,
+    max_bytes: usize,
+    current_bytes: usize,
+    events_seen: u64,
+    dropped_events: u64,
+    entries: VecDeque<(FridaMessageRecord, usize)>,
+}
+
+impl BoundedEventRing {
+    /// Construct an empty ring buffer bounded by both entry count and total payload bytes.
+    pub fn new(max_messages: usize, max_bytes: usize) -> Self {
+        Self {
+            max_messages: max_messages.max(1),
+            max_bytes: max_bytes.max(1024),
+            current_bytes: 0,
+            events_seen: 0,
+            dropped_events: 0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    /// Record an observed event frame (even if it carried no structured message record).
+    pub fn record_seen(&mut self) {
+        self.events_seen = self.events_seen.saturating_add(1);
+    }
+
+    /// Push a structured message record, evicting the oldest entries to maintain count & byte caps.
+    pub fn push(&mut self, record: FridaMessageRecord) {
+        self.record_seen();
+        let approx_bytes = estimate_record_bytes(&record);
+        if approx_bytes > self.max_bytes {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return;
+        }
+        while self.entries.len() >= self.max_messages
+            || self.current_bytes.saturating_add(approx_bytes) > self.max_bytes
+        {
+            if let Some((_, evicted_bytes)) = self.entries.pop_front() {
+                self.current_bytes = self.current_bytes.saturating_sub(evicted_bytes);
+                self.dropped_events = self.dropped_events.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        self.current_bytes = self.current_bytes.saturating_add(approx_bytes);
+        self.entries.push_back((record, approx_bytes));
+    }
+
+    pub const fn events_seen(&self) -> u64 {
+        self.events_seen
+    }
+
+    pub const fn dropped_events(&self) -> u64 {
+        self.dropped_events
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.current_bytes = 0;
+    }
+}
+
+fn estimate_record_bytes(record: &FridaMessageRecord) -> usize {
+    let payload_len = serde_json::to_vec(&record.payload).map_or(64, |bytes| bytes.len());
+    let data_len = record.data.as_ref().map_or(0, String::len);
+    let script_len = record.script.as_ref().map_or(0, String::len);
+    record
+        .session
+        .len()
+        .saturating_add(payload_len)
+        .saturating_add(data_len)
+        .saturating_add(script_len)
+        .saturating_add(64)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::BufReader;
+
+    use super::*;
+    use crate::types::FridaMessageKind;
+
+    #[tokio::test]
+    async fn bounded_ndjson_reader_rejects_oversized_frame_before_unbounded_allocation() {
+        let oversized = format!("{}\n", "x".repeat(2048));
+        let mut reader = BufReader::new(oversized.as_bytes());
+        let err = read_bounded_ndjson_line(&mut reader, 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FridaError::LimitExceeded(_)));
+    }
+
+    #[test]
+    fn bounded_event_ring_evicts_oldest_entries_when_capped() {
+        let mut ring = BoundedEventRing::new(2, 4096);
+        for seq in 1..=4_u64 {
+            ring.push(FridaMessageRecord {
+                seq,
+                kind: FridaMessageKind::Send,
+                session: "session-1".to_owned(),
+                script: None,
+                payload: serde_json::json!({"seq": seq}),
+                data: None,
+                timestamp: 1_700_000_000_000,
+            });
+        }
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.events_seen(), 4);
+        assert_eq!(ring.dropped_events(), 2);
+    }
+}
