@@ -35,12 +35,12 @@ use crate::{
     types::{
         DEFAULT_MAX_ACTIVE_SESSIONS, DEFAULT_MAX_BUFFERED_EVENT_BYTES,
         DEFAULT_MAX_BUFFERED_MESSAGES, DEFAULT_MAX_HOOKS_PER_SESSION,
-        DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_SCAN_BYTES,
-        DEFAULT_MAX_SCRIPT_SOURCE_BYTES, DEFAULT_MAX_SCRIPTS_PER_SESSION,
+        DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_RPC_RESULT_BYTES,
+        DEFAULT_MAX_SCAN_BYTES, DEFAULT_MAX_SCRIPT_SOURCE_BYTES, DEFAULT_MAX_SCRIPTS_PER_SESSION,
         DEFAULT_MAX_WORKER_FRAME_BYTES, DEFAULT_MAX_WRITE_BYTES, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
         DEFAULT_START_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS, FRIDA_EXEC_HANDLE, FRIDA_WORKER_HANDLE,
-        FridaAction, HARD_MAX_READ_BYTES, HARD_MAX_SCAN_BYTES, HARD_MAX_WRITE_BYTES,
-        MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, WORKSPACE_ROOT_HANDLE,
+        FridaAction, HARD_MAX_READ_BYTES, HARD_MAX_RPC_RESULT_BYTES, HARD_MAX_SCAN_BYTES,
+        HARD_MAX_WRITE_BYTES, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, WORKSPACE_ROOT_HANDLE,
     },
 };
 
@@ -228,7 +228,7 @@ pub fn classify_frida_action_with_target(
             if let Ok(worker_handle) = parse_resource_handle(FRIDA_WORKER_HANDLE) {
                 required_capabilities.push(CapabilitySpec::ProcessSpawn {
                     allowed_program_handles: vec![worker_handle],
-                    allow_network: requires_network,
+                    allow_network: false,
                 });
             }
             (
@@ -260,7 +260,7 @@ pub fn classify_frida_action_with_target(
             if !allowed_program_handles.is_empty() {
                 required_capabilities.push(CapabilitySpec::ProcessSpawn {
                     allowed_program_handles,
-                    allow_network: requires_network,
+                    allow_network: false,
                 });
             }
             (false, SchedulingClass::Exec, severity, tier, true)
@@ -369,25 +369,22 @@ pub fn authorize_frida_capabilities(
             }
             CapabilitySpec::ProcessSpawn {
                 allowed_program_handles,
-                allow_network,
+                ..
             } => {
-                let grants_worker = allowed_program_handles
+                // `ProcessSpawn { allow_network: true }` MUST NEVER satisfy remote Frida network
+                // authority: every remote operation requires an origin-specific `NetworkConnect`
+                // grant so origin pinning and later revocation cannot be bypassed.
+                if allowed_program_handles
                     .iter()
-                    .any(|handle| handle.as_str() == FRIDA_WORKER_HANDLE);
-                let grants_exec = allowed_program_handles
-                    .iter()
-                    .any(|handle| handle.as_str() == FRIDA_EXEC_HANDLE);
-                if grants_worker {
+                    .any(|handle| handle.as_str() == FRIDA_WORKER_HANDLE)
+                {
                     has_worker_spawn = true;
-                    if *allow_network {
-                        has_network_grant = true;
-                    }
                 }
-                if grants_exec {
+                if allowed_program_handles
+                    .iter()
+                    .any(|handle| handle.as_str() == FRIDA_EXEC_HANDLE)
+                {
                     has_exec_spawn = true;
-                    if *allow_network {
-                        has_network_grant = true;
-                    }
                 }
             }
             CapabilitySpec::NetworkConnect {
@@ -474,12 +471,20 @@ pub fn authorize_frida_capabilities(
         ));
     }
 
-    if classification.requires_network && !has_network_grant {
-        let target_label = classification.remote_device.as_deref().unwrap_or("remote");
-        return Err(FridaError::CapabilityDenied(format!(
-            "frida action `{}` targeting remote device `{target_label}` requires matching Tcp/DenyAll NetworkConnect or ProcessSpawn allow_network authorization",
-            classification.action.as_str()
-        )));
+    if classification.requires_network {
+        let Some(ref expected_origin) = expected_remote_origin else {
+            let target_label = classification.remote_device.as_deref().unwrap_or("remote");
+            return Err(FridaError::CapabilityDenied(format!(
+                "frida action `{}` targeting unpinned remote alias `{target_label}` denied: specify an explicit host:port endpoint authorized by an origin-specific Tcp/DenyAll NetworkConnect grant",
+                classification.action.as_str()
+            )));
+        };
+        if !has_network_grant {
+            return Err(FridaError::CapabilityDenied(format!(
+                "frida action `{}` targeting remote origin `{expected_origin}` requires an exact Tcp/DenyAll NetworkConnect grant (ProcessSpawn allow_network cannot bypass origin-specific NetworkConnect)",
+                classification.action.as_str()
+            )));
+        }
     }
 
     Ok(())
@@ -531,6 +536,8 @@ pub struct FridaToolConfig {
     pub max_write_bytes: usize,
     /// Maximum UTF-8 bytes allowed for `load`/`eval` JavaScript source or `script_file`.
     pub max_script_source_bytes: usize,
+    /// Maximum serialized byte budget for `call`/`eval` RPC results enforced pre-allocation (`CS-37`).
+    pub max_rpc_result_bytes: usize,
     /// Maximum NDJSON response line bytes accepted from the worker (`CS-37`).
     pub max_worker_frame_bytes: usize,
     /// Maximum asynchronous messages retained in the bounded ring buffer (`CS-37`).
@@ -598,6 +605,7 @@ impl FridaToolConfig {
             max_scan_bytes: DEFAULT_MAX_SCAN_BYTES,
             max_write_bytes: DEFAULT_MAX_WRITE_BYTES,
             max_script_source_bytes: DEFAULT_MAX_SCRIPT_SOURCE_BYTES,
+            max_rpc_result_bytes: DEFAULT_MAX_RPC_RESULT_BYTES,
             max_worker_frame_bytes: DEFAULT_MAX_WORKER_FRAME_BYTES,
             max_buffered_messages: DEFAULT_MAX_BUFFERED_MESSAGES,
             max_buffered_event_bytes: DEFAULT_MAX_BUFFERED_EVENT_BYTES,
@@ -612,20 +620,27 @@ impl FridaToolConfig {
         }
     }
 
-    /// Return the enforceable [`TrustClass`] matching `self.execution_mode`.
+    /// Return the enforceable [`TrustClass`] matching `self.execution_mode` and transport.
     ///
-    /// `OsConfined` maps to [`TrustClass::ConfinedNative`]; `CleanEnvProcess` (unconfined
-    /// operator mode) MUST advertise [`TrustClass::PrivilegedService`] rather than falsely
-    /// claiming OS confinement.
+    /// ONLY built-in `OsConfined` execution (`self.transport.is_none()`) may advertise
+    /// [`TrustClass::ConfinedNative`]. Unconfined `CleanEnvProcess` mode AND any custom injected
+    /// [`FridaWorkerTransport`] MUST advertise [`TrustClass::PrivilegedService`] rather than
+    /// falsely claiming OS confinement.
     pub const fn effective_trust_class(&self) -> TrustClass {
+        if self.transport.is_some() {
+            return TrustClass::PrivilegedService;
+        }
         match self.execution_mode {
             FridaExecutionMode::OsConfined => TrustClass::ConfinedNative,
             FridaExecutionMode::CleanEnvProcess => TrustClass::PrivilegedService,
         }
     }
 
-    /// Return the module identifier matching `self.execution_mode`.
+    /// Return the module identifier matching [`Self::effective_trust_class`].
     pub const fn effective_module_id(&self) -> &'static str {
+        if self.transport.is_some() {
+            return UNCONFINED_MODULE_ID;
+        }
         match self.execution_mode {
             FridaExecutionMode::OsConfined => MODULE_ID,
             FridaExecutionMode::CleanEnvProcess => UNCONFINED_MODULE_ID,
@@ -696,6 +711,11 @@ impl FridaToolConfig {
 
     pub fn with_max_script_source_bytes(mut self, max_bytes: usize) -> Self {
         self.max_script_source_bytes = max_bytes.max(1);
+        self
+    }
+
+    pub fn with_max_rpc_result_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_rpc_result_bytes = max_bytes.clamp(256, HARD_MAX_RPC_RESULT_BYTES);
         self
     }
 

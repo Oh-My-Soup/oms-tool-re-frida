@@ -11,9 +11,192 @@ const MAX_HOOK_STRING_UTF16_UNITS = 256;
 const MAX_BACKTRACE_FRAMES = 16;
 const MAX_FRAME_TEXT_CHARS = 256;
 const MAX_EVAL_RESULT_BYTES = 64 * 1024;
+const MAX_RESULT_DEPTH = 32;
+const MAX_RESULT_NODES = 4096;
 
 const hooks = new Map();
 let nextHookId = 1;
+
+function utf8ByteLenBounded(text, budget) {
+  if (text.length > budget) return budget + 1;
+  let bytes = 0;
+  for (let idx = 0; idx < text.length; idx++) {
+    const code = text.charCodeAt(idx);
+    if (code < 0x20) {
+      bytes += 6;
+    } else if (code === 0x22 || code === 0x5c) {
+      bytes += 2;
+    } else if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && idx + 1 < text.length) {
+      const next = text.charCodeAt(idx + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        idx++;
+      } else {
+        bytes += 6;
+      }
+    } else if (code >= 0xd800 && code <= 0xdfff) {
+      bytes += 6;
+    } else {
+      bytes += 3;
+    }
+    if (bytes > budget) return budget + 1;
+  }
+  return bytes;
+}
+
+function measureAndValidateResult(value, maxBytes) {
+  const state = { remaining: maxBytes, nodes: 0, ancestors: new Set() };
+
+  function consume(cost) {
+    state.remaining -= cost;
+    if (state.remaining < 0) {
+      throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+    }
+  }
+
+  function visit(item, depth) {
+    if (depth > MAX_RESULT_DEPTH) {
+      throw new Error(`eval result nesting depth exceeded cap ${MAX_RESULT_DEPTH}`);
+    }
+    state.nodes++;
+    if (state.nodes > MAX_RESULT_NODES) {
+      throw new Error(`eval result node count exceeded cap ${MAX_RESULT_NODES}`);
+    }
+    if (item === undefined || item === null) {
+      consume(4);
+      return null;
+    }
+    const kind = typeof item;
+    if (kind === 'boolean') {
+      consume(item ? 4 : 5);
+      return item;
+    }
+    if (kind === 'number') {
+      consume(Number.isFinite(item) ? String(item).length : 4);
+      return item;
+    }
+    if (kind === 'bigint') {
+      const abs = item < 0n ? -item : item;
+      if (abs >= (1n << 4096n)) {
+        throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+      }
+      const text = item.toString();
+      consume(text.length + 2);
+      return text;
+    }
+    if (kind === 'string') {
+      const len = utf8ByteLenBounded(item, Math.max(0, state.remaining - 2));
+      consume(len + 2);
+      return item;
+    }
+    if (kind === 'symbol' || kind === 'function') {
+      consume(4);
+      return null;
+    }
+    if (item instanceof Date) {
+      const iso = Date.prototype.toISOString.call(item);
+      consume(iso.length + 2);
+      return iso;
+    }
+    if (typeof NativePointer !== 'undefined' && item instanceof NativePointer) {
+      const ptrText = item.toString();
+      consume(ptrText.length + 2);
+      return ptrText;
+    }
+    if (typeof item.toJSON === 'function') {
+      throw new Error('eval result with custom toJSON is rejected to prevent unbounded serialization');
+    }
+    if (item instanceof ArrayBuffer) {
+      if (depth > 0) {
+        throw new Error('eval result nested ArrayBuffer is rejected to prevent unbounded JSON expansion');
+      }
+      const cost = item.byteLength * 5 + 4;
+      if (cost > state.remaining) {
+        throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+      }
+      consume(cost);
+      return ArrayBuffer.prototype.slice.call(item, 0, item.byteLength);
+    }
+    if (ArrayBuffer.isView(item)) {
+      if (depth > 0) {
+        throw new Error('eval result nested TypedArray/DataView is rejected to prevent unbounded JSON expansion');
+      }
+      const cost = item.byteLength * 5 + 4;
+      if (cost > state.remaining) {
+        throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+      }
+      consume(cost);
+      return ArrayBuffer.prototype.slice.call(item.buffer, item.byteOffset, item.byteOffset + item.byteLength);
+    }
+    if (state.ancestors.has(item)) {
+      throw new Error('eval result contains circular reference');
+    }
+    if (Array.isArray(item)) {
+      if (item.length > MAX_RESULT_NODES || item.length > state.remaining) {
+        throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+      }
+      state.ancestors.add(item);
+      try {
+        consume(2);
+        const out = [];
+        for (let idx = 0; idx < item.length; idx++) {
+          if (idx > 0) consume(1);
+          out.push(visit(item[idx], depth + 1));
+        }
+        return out;
+      } finally {
+        state.ancestors.delete(item);
+      }
+    }
+    if (item instanceof Error) {
+      const errName = typeof item.name === 'string' ? item.name.slice(0, 128) : 'Error';
+      const msg = typeof item.message === 'string' ? item.message : 'Error';
+      const nameBytes = utf8ByteLenBounded(errName, Math.max(0, state.remaining - 24));
+      consume(nameBytes + 12);
+      const msgBytes = utf8ByteLenBounded(msg, Math.max(0, state.remaining - 12));
+      consume(msgBytes + 12);
+      const errOut = Object.create(null);
+      errOut.name = errName;
+      errOut.message = msg;
+      return errOut;
+    }
+    if (item instanceof Map || item instanceof Set) {
+      if (item.size > state.remaining) {
+        throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+      }
+      throw new Error('eval result Map/Set must be converted to a bounded plain array or object');
+    }
+    const keys = Object.keys(item);
+    if (keys.length > MAX_RESULT_NODES || keys.length * 4 > state.remaining) {
+      throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+    }
+    state.ancestors.add(item);
+    try {
+      consume(2);
+      const out = Object.create(null);
+      for (let idx = 0; idx < keys.length; idx++) {
+        if (idx > 0) consume(1);
+        const key = keys[idx];
+        const keyBytes = utf8ByteLenBounded(key, Math.max(0, state.remaining - 3));
+        consume(keyBytes + 3);
+        const propVal = item[key];
+        if (typeof propVal === 'undefined' || typeof propVal === 'function' || typeof propVal === 'symbol') {
+          continue;
+        }
+        out[key] = visit(propVal, depth + 1);
+      }
+      return out;
+    } finally {
+      state.ancestors.delete(item);
+    }
+  }
+
+  return visit(value, 0);
+}
 
 function clampLimit(limit, hardCap) {
   const cap = hardCap || MAX_LIST_LIMIT;
@@ -335,26 +518,20 @@ rpc.exports = {
       .map(([id, e]) => ({ id, spec: e.spec, address: e.address }));
   },
 
-  evaluate(source) {
+  evaluate(source, maxBytes) {
+    const requested = Number(maxBytes);
+    const cap =
+      Number.isFinite(requested) && requested >= 256
+        ? Math.min(Math.floor(requested), MAX_EVAL_RESULT_BYTES)
+        : MAX_EVAL_RESULT_BYTES;
     const result = (0, eval)(source);
-    if (result === undefined) return null;
-    if (result === null || typeof result !== 'object') {
-      const text = String(result);
-      if (text.length > MAX_EVAL_RESULT_BYTES) {
-        throw new Error(`eval result exceeded ${MAX_EVAL_RESULT_BYTES} byte cap`);
-      }
-      return result;
+    if (
+      result !== null &&
+      (typeof result === 'object' || typeof result === 'function') &&
+      typeof result.then === 'function'
+    ) {
+      return Promise.resolve(result).then(resolved => measureAndValidateResult(resolved, cap));
     }
-    try {
-      const encoded = JSON.stringify(result);
-      if (encoded && encoded.length > MAX_EVAL_RESULT_BYTES) {
-        throw new Error(`eval result exceeded ${MAX_EVAL_RESULT_BYTES} byte cap`);
-      }
-      return result;
-    } catch (err) {
-      if (err && String(err.message || err).includes('byte cap')) throw err;
-      const fallback = String(result);
-      return fallback.slice(0, MAX_EVAL_RESULT_BYTES);
-    }
+    return measureAndValidateResult(result, cap);
   },
 };

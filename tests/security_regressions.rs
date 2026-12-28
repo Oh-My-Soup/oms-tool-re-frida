@@ -31,17 +31,20 @@ use oms_sdk::{
     Tool, ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_re_frida::{
-    FRIDA_AGENT_SOURCE, FRIDA_EXEC_HANDLE, FRIDA_TOOL_ID, FRIDA_WORKER_HANDLE,
-    FridaAttachTargetRule, FridaExecutionMode, FridaMessageKind, FridaProcessInfo, FridaTool,
-    FridaToolConfig, MAX_CALL_ARG_DEPTH, MAX_CALL_ARGS, MAX_CALL_ARGS_BYTES, MODULE_ID,
-    MODULE_VERSION, MockFridaWorkerTransport, REDACTED_PLACEHOLDER, UNCONFINED_MODULE_ID,
-    WORKSPACE_ROOT_HANDLE, build_rpc_server, build_worker_confinement_policy, frida_attach_handle,
-    frida_kill_handle, frida_spawn_target_id, handshake_info_for_config,
-    privileged_module_manifest_toml,
+    FRIDA_AGENT_SOURCE, FRIDA_EXEC_HANDLE, FRIDA_PINNED_DEPENDENCY, FRIDA_PINNED_VERSION,
+    FRIDA_PROTOCOL_VERSION, FRIDA_TOOL_ID, FRIDA_WORKER_HANDLE, FRIDA_WORKER_SCRIPT,
+    FridaAttachTargetRule, FridaError, FridaExecutionMode, FridaMessageKind, FridaProcessInfo,
+    FridaTool, FridaToolConfig, FridaWorkerSupervisor, MAX_CALL_ARG_DEPTH, MAX_CALL_ARGS,
+    MAX_CALL_ARGS_BYTES, MODULE_ID, MODULE_VERSION, MockFridaWorkerTransport, REDACTED_PLACEHOLDER,
+    UNCONFINED_MODULE_ID, WORKSPACE_ROOT_HANDLE, WorkerReadyInfo, build_rpc_server,
+    build_worker_confinement_policy, frida_attach_handle, frida_kill_handle, frida_spawn_target_id,
+    handshake_info_for_config, is_supported_frida_version, pinned_frida_version,
+    privileged_module_manifest_toml, validate_worker_ready_info, worker_requirements_txt,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::Barrier;
 
 fn bare_exec_grants(allow_network: bool) -> Vec<CapabilitySpec> {
     vec![
@@ -793,7 +796,13 @@ async fn concurrent_attaches_respect_session_limit_and_roll_back_failed_reservat
 async fn concurrent_stop_fences_against_inflight_attach_and_never_destroys_foreign_work() {
     let temp = TempDir::new().unwrap();
     let mock = Arc::new(MockFridaWorkerTransport::new());
-    mock.set_op_delay("attach", Duration::from_millis(80));
+    let attach_entered = Arc::new(Barrier::new(2));
+    let attach_release = Arc::new(Barrier::new(2));
+    mock.set_op_barrier(
+        "attach",
+        Arc::clone(&attach_entered),
+        Some(Arc::clone(&attach_release)),
+    );
 
     let config = FridaToolConfig::new(temp.path())
         .with_transport(mock.clone())
@@ -804,32 +813,50 @@ async fn concurrent_stop_fences_against_inflight_attach_and_never_destroys_forei
     let attach_grants = grants_with_handles(&[frida_attach_handle("target_app").unwrap()], false);
 
     let tool_attach = Arc::clone(&tool);
+    let attach_grants_clone = attach_grants.clone();
     let attach_task = tokio::spawn(async move {
         tool_attach
             .execute(
                 make_invocation(
                     owner,
                     json!({ "action": "attach", "pid": 4242 }),
-                    attach_grants,
+                    attach_grants_clone,
                 ),
                 make_ctx(CancelSignal::never()),
             )
             .await
     });
 
-    // Wait briefly so `attach` enters its awaited RPC under `lifecycle.read()`, then issue a
-    // foreign `stop` from `intruder`.
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    let stop_result = tool
-        .execute(
-            make_invocation(
-                intruder,
-                json!({ "action": "stop" }),
-                bare_exec_grants(false),
-            ),
-            make_ctx(CancelSignal::never()),
-        )
-        .await;
+    // Deterministically synchronize until `attach` has acquired `lifecycle.read()`, reserved its
+    // session slot, and entered the awaited `attach` worker RPC.
+    attach_entered.wait().await;
+
+    let tool_stop = Arc::clone(&tool);
+    let stop_task = tokio::spawn(async move {
+        tool_stop
+            .execute(
+                make_invocation(
+                    intruder,
+                    json!({ "action": "stop" }),
+                    bare_exec_grants(false),
+                ),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+    });
+
+    // Yield repeatedly and verify `stop` cannot overtake the in-flight `attach` while
+    // `lifecycle.read()` is held.
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !stop_task.is_finished(),
+        "concurrent foreign stop must wait on the async lifecycle write lock while attach is in flight"
+    );
+
+    // Release `attach` deterministically so it commits `owner`'s session and drops `lifecycle.read()`.
+    attach_release.wait().await;
 
     let attached = attach_task.await.unwrap().unwrap();
     let sid = attached
@@ -838,6 +865,7 @@ async fn concurrent_stop_fences_against_inflight_attach_and_never_destroys_forei
         .and_then(Value::as_str)
         .unwrap()
         .to_owned();
+    let stop_result = stop_task.await.unwrap();
 
     // Foreign `stop` MUST have waited for the lifecycle fence and failed closed with
     // CapabilityDenied (ForeignOwnerConflict) instead of tearing down `owner`'s session.
@@ -860,6 +888,57 @@ async fn concurrent_stop_fences_against_inflight_attach_and_never_destroys_forei
         .await
         .unwrap();
     assert!(first_text(&read_out).contains("48 8b 05 11"));
+
+    // Verify barrier-held cancelled attach rolls back cleanly so a subsequent stop succeeds.
+    mock.clear_op_barrier("attach");
+    tool.execute(
+        make_invocation(
+            owner,
+            json!({ "action": "detach", "session": sid }),
+            bare_exec_grants(false),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .unwrap();
+
+    let cancel_entered = Arc::new(Barrier::new(2));
+    let cancel_release = Arc::new(Barrier::new(2));
+    mock.set_op_barrier(
+        "attach",
+        Arc::clone(&cancel_entered),
+        Some(Arc::clone(&cancel_release)),
+    );
+    let (cancel_tx, cancel_rx) = CancelSignal::channel();
+    let tool_cancelled = Arc::clone(&tool);
+    let cancelled_attach = tokio::spawn(async move {
+        tool_cancelled
+            .execute(
+                make_invocation(
+                    owner,
+                    json!({ "action": "attach", "pid": 4242 }),
+                    attach_grants,
+                ),
+                make_ctx(cancel_rx),
+            )
+            .await
+    });
+    cancel_entered.wait().await;
+    let _ = cancel_tx.send(true);
+    let cancel_err = cancelled_attach.await.unwrap().unwrap_err();
+    assert!(matches!(cancel_err, SdkError::Cancelled(_)));
+    mock.clear_op_barrier("attach");
+
+    tool.execute(
+        make_invocation(
+            intruder,
+            json!({ "action": "stop" }),
+            bare_exec_grants(false),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -1370,4 +1449,375 @@ fn attach_rule_rejects_wildcard_without_stable_identity_anchor() {
     let valid = FridaAttachTargetRule::new("app")
         .with_executable_path(Path::new("/workspace/app").to_string_lossy());
     assert!(valid.validate().is_ok());
+}
+
+#[tokio::test]
+async fn process_spawn_allow_network_cannot_bypass_origin_specific_network_connect_or_revocation() {
+    let temp = TempDir::new().unwrap();
+    let mock = Arc::new(MockFridaWorkerTransport::new());
+    let primary_remote_dev = "127.0.0.1:27042";
+    let primary_origin = "tcp://127.0.0.1:27042";
+    let metadata_remote_dev = "169.254.169.254:27042";
+
+    let config = FridaToolConfig::new(temp.path())
+        .with_transport(mock.clone())
+        .with_attach_target(target_app_rule(primary_remote_dev, true))
+        .with_attach_target(target_app_rule(metadata_remote_dev, true));
+    let tool = FridaTool::new(config);
+    let caller = SessionId::new(42);
+
+    // 1. Generic ProcessSpawn { allow_network: true } MUST NOT authorize any remote device or alias.
+    for remote_dev in [
+        primary_remote_dev,
+        metadata_remote_dev,
+        "remote",
+        "socket",
+        "tcp",
+        "barebone",
+    ] {
+        let err = tool
+            .execute(
+                make_invocation(
+                    caller,
+                    json!({ "action": "processes", "device": remote_dev }),
+                    readonly_grants(true),
+                ),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "ProcessSpawn allow_network=true must not authorize remote `{remote_dev}`, got {err:?}"
+        );
+    }
+
+    // 2. invocation_capabilities fails closed for unpinned remote aliases.
+    for unpinned in ["remote", "socket", "tcp", "barebone"] {
+        let cap_err = tool
+            .invocation_capabilities(&json!({ "action": "processes", "device": unpinned }))
+            .unwrap_err();
+        assert!(
+            matches!(cap_err, SdkError::CapabilityDenied(_)),
+            "unpinned alias `{unpinned}` must fail invocation_capabilities, got {cap_err:?}"
+        );
+    }
+
+    // 3. Exact primary origin NetworkConnect + ProcessSpawn { allow_network: true } still denies metadata origin.
+    let mut primary_origin_grants = grants_with_handles(
+        &[
+            frida_attach_handle("target_app").unwrap(),
+            frida_kill_handle("target_app").unwrap(),
+        ],
+        true,
+    );
+    primary_origin_grants.push(CapabilitySpec::NetworkConnect {
+        origin: primary_origin.to_owned(),
+        protocol: NetworkProtocol::Tcp,
+        redirect_policy: RedirectPolicy::DenyAll,
+    });
+    let err_wrong_origin = tool
+        .execute(
+            make_invocation(
+                caller,
+                json!({ "action": "attach", "device": metadata_remote_dev, "pid": 4242 }),
+                primary_origin_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_wrong_origin, SdkError::CapabilityDenied(_)));
+
+    // 4. Attach and load a script on primary origin while primary NetworkConnect is granted.
+    let attached = tool
+        .execute(
+            make_invocation(
+                caller,
+                json!({ "action": "attach", "device": primary_remote_dev, "pid": 4242 }),
+                primary_origin_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    let sid = attached
+        .details_json
+        .get("session")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let loaded = tool
+        .execute(
+            make_invocation(
+                caller,
+                json!({ "action": "load", "session": sid, "source": "send('net');" }),
+                primary_origin_grants,
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    let script_id = loaded
+        .details_json
+        .get("script")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    // 5. Revoke NetworkConnect while KEEPING ProcessSpawn { allow_network: true }!
+    //    EVERY follow-up operation on the remote session MUST fail closed!
+    let spawn_allow_net_only_exec = grants_with_handles(
+        &[
+            frida_attach_handle("target_app").unwrap(),
+            frida_kill_handle("target_app").unwrap(),
+        ],
+        true,
+    );
+    let spawn_allow_net_only_ro = readonly_grants(true);
+
+    for (args, grants) in [
+        (
+            json!({ "action": "read", "session": sid, "target": "0x1000", "size": 8 }),
+            spawn_allow_net_only_ro.clone(),
+        ),
+        (
+            json!({ "action": "modules", "session": sid }),
+            spawn_allow_net_only_ro.clone(),
+        ),
+        (
+            json!({ "action": "messages", "session": sid }),
+            spawn_allow_net_only_ro.clone(),
+        ),
+        (
+            json!({ "action": "messages" }),
+            spawn_allow_net_only_ro.clone(),
+        ),
+        (json!({ "action": "sessions" }), spawn_allow_net_only_ro),
+        (
+            json!({ "action": "write", "session": sid, "target": "0x1000", "data": "90" }),
+            spawn_allow_net_only_exec.clone(),
+        ),
+        (
+            json!({ "action": "eval", "session": sid, "source": "1+1" }),
+            spawn_allow_net_only_exec.clone(),
+        ),
+        (
+            json!({ "action": "call", "script": script_id, "method": "ping" }),
+            spawn_allow_net_only_exec.clone(),
+        ),
+        (
+            json!({ "action": "unload", "script": script_id }),
+            spawn_allow_net_only_exec.clone(),
+        ),
+        (
+            json!({ "action": "hook", "session": sid, "target": "0x1000" }),
+            spawn_allow_net_only_exec.clone(),
+        ),
+        (
+            json!({ "action": "detach", "session": sid }),
+            spawn_allow_net_only_exec.clone(),
+        ),
+        (
+            json!({ "action": "kill", "session": sid }),
+            spawn_allow_net_only_exec,
+        ),
+    ] {
+        let err = tool
+            .execute(
+                make_invocation(caller, args.clone(), grants),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "revoked NetworkConnect must fail closed on {args} even when ProcessSpawn allow_network=true, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn pinned_frida_version_enforcement_accepts_only_declared_exact_dependency() {
+    assert_eq!(worker_requirements_txt().trim(), FRIDA_PINNED_DEPENDENCY);
+    assert_eq!(pinned_frida_version().unwrap(), FRIDA_PINNED_VERSION);
+    assert!(is_supported_frida_version(FRIDA_PINNED_VERSION));
+
+    let valid = WorkerReadyInfo {
+        protocol: FRIDA_PROTOCOL_VERSION,
+        frida_version: FRIDA_PINNED_VERSION.to_owned(),
+        python: "3.12.0".to_owned(),
+        executable: "/usr/bin/python3".to_owned(),
+    };
+    validate_worker_ready_info(&valid).unwrap();
+
+    for rejected in [
+        "16.5.9",
+        "17.0.0",
+        "17.16.9",
+        "17.17.1",
+        "17.18.0",
+        "17.32.2",
+        "18.0.0",
+        "17.17.0-mock",
+        "17.17.0+custom",
+        "",
+    ] {
+        assert!(!is_supported_frida_version(rejected), "{rejected}");
+        let info = WorkerReadyInfo {
+            protocol: FRIDA_PROTOCOL_VERSION,
+            frida_version: rejected.to_owned(),
+            python: "3.12.0".to_owned(),
+            executable: "/usr/bin/python3".to_owned(),
+        };
+        let err = validate_worker_ready_info(&info).unwrap_err();
+        assert!(
+            matches!(err, FridaError::WorkerProtocol(_)),
+            "version `{rejected}` must fail WorkerProtocol validation, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn custom_transport_forces_privileged_service_even_under_os_confined_execution_mode() {
+    let temp = TempDir::new().unwrap();
+    let mock = Arc::new(MockFridaWorkerTransport::new());
+    let limits = WireLimits::default();
+
+    // 1. Config with OsConfined + custom transport MUST advertise PrivilegedService.
+    let custom_cfg = FridaToolConfig::new(temp.path())
+        .with_execution_mode(FridaExecutionMode::OsConfined)
+        .with_transport(mock.clone());
+    assert_eq!(
+        custom_cfg.effective_trust_class(),
+        TrustClass::PrivilegedService
+    );
+    assert_eq!(custom_cfg.effective_module_id(), UNCONFINED_MODULE_ID);
+    let custom_hs = handshake_info_for_config(&custom_cfg, &limits);
+    assert_eq!(custom_hs.module_id, UNCONFINED_MODULE_ID);
+
+    // 2. FridaWorkerSupervisor::with_transport + FridaTool::with_supervisor ALSO enforce
+    //    PrivilegedService even if caller passed an OsConfined config without transport set.
+    let base_confined = FridaToolConfig::new(temp.path());
+    assert_eq!(
+        base_confined.effective_trust_class(),
+        TrustClass::ConfinedNative
+    );
+    let supervisor = Arc::new(FridaWorkerSupervisor::with_transport(
+        base_confined.clone(),
+        mock,
+    ));
+    assert_eq!(
+        supervisor.effective_trust_class(),
+        TrustClass::PrivilegedService
+    );
+    assert_eq!(supervisor.effective_module_id(), UNCONFINED_MODULE_ID);
+    let wrapped_tool = FridaTool::with_supervisor(base_confined.clone(), supervisor);
+    assert_eq!(
+        wrapped_tool.effective_trust_class(),
+        TrustClass::PrivilegedService
+    );
+    assert_eq!(wrapped_tool.effective_module_id(), UNCONFINED_MODULE_ID);
+
+    // 3. Live duplex Protobuf RPC server with custom transport MUST reject ConfinedNative identity
+    //    and verify strictly as PrivilegedService under UNCONFINED_MODULE_ID.
+    let server_custom = build_rpc_server(custom_cfg);
+    let (client_to_custom, custom_reader) = tokio::io::duplex(256 * 1024);
+    let (custom_writer, custom_to_client) = tokio::io::duplex(256 * 1024);
+    let task_custom = tokio::spawn(async move {
+        let _ = server_custom
+            .serve(custom_reader, custom_writer, ConnectionEpoch::initial())
+            .await;
+    });
+    let host_info = default_handshake_info(
+        "oms/test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+    let client_custom = RpcToolClient::connect(
+        custom_to_client,
+        client_to_custom,
+        ConnectionEpoch::initial(),
+        host_info.clone(),
+        Arc::new(DenyAllHostCapProxy::new("custom transport trust test")),
+        limits.clone(),
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        client_custom
+            .verify_identity(MODULE_ID, MODULE_VERSION, TrustClass::ConfinedNative)
+            .is_err(),
+        "custom transport server must NEVER verify as ConfinedNative"
+    );
+    client_custom
+        .verify_identity(
+            UNCONFINED_MODULE_ID,
+            MODULE_VERSION,
+            TrustClass::PrivilegedService,
+        )
+        .unwrap();
+    drop(client_custom);
+    let _ = tokio::time::timeout(Duration::from_secs(5), task_custom).await;
+
+    // 4. Positive control: built-in OsConfined server without custom transport verifies ConfinedNative.
+    let server_confined = build_rpc_server(base_confined);
+    let (client_to_confined, confined_reader) = tokio::io::duplex(256 * 1024);
+    let (confined_writer, confined_to_client) = tokio::io::duplex(256 * 1024);
+    let task_confined = tokio::spawn(async move {
+        let _ = server_confined
+            .serve(confined_reader, confined_writer, ConnectionEpoch::initial())
+            .await;
+    });
+    let client_confined = RpcToolClient::connect(
+        confined_to_client,
+        client_to_confined,
+        ConnectionEpoch::initial(),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("confined trust control test")),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+    client_confined
+        .verify_identity(MODULE_ID, MODULE_VERSION, TrustClass::ConfinedNative)
+        .unwrap();
+    drop(client_confined);
+    let _ = tokio::time::timeout(Duration::from_secs(5), task_confined).await;
+}
+
+#[test]
+fn resident_agent_and_worker_enforce_preallocation_rpc_and_eval_result_bounds() {
+    assert!(
+        !FRIDA_AGENT_SOURCE.contains("JSON.stringify(result)"),
+        "resident agent must validate eval results BEFORE calling JSON.stringify"
+    );
+    assert!(FRIDA_AGENT_SOURCE.contains("measureAndValidateResult("));
+    assert!(FRIDA_AGENT_SOURCE.contains("utf8ByteLenBounded("));
+    assert!(FRIDA_AGENT_SOURCE.contains("MAX_RESULT_DEPTH"));
+    assert!(FRIDA_AGENT_SOURCE.contains("MAX_RESULT_NODES"));
+    assert!(FRIDA_AGENT_SOURCE.contains("item.byteLength"));
+    assert!(FRIDA_AGENT_SOURCE.contains("typeof item.toJSON === 'function'"));
+    assert!(FRIDA_AGENT_SOURCE.contains("Promise.resolve(result).then("));
+    assert!(FRIDA_AGENT_SOURCE.contains("Object.create(null)"));
+    assert!(FRIDA_AGENT_SOURCE.contains("Date.prototype.toISOString.call("));
+    assert!(FRIDA_AGENT_SOURCE.contains("ArrayBuffer.prototype.slice.call("));
+    assert!(FRIDA_AGENT_SOURCE.contains("nested ArrayBuffer is rejected"));
+    assert!(FRIDA_AGENT_SOURCE.contains("code < 0x20"));
+    assert!(FRIDA_AGENT_SOURCE.contains("typeof item.name === 'string'"));
+
+    assert!(FRIDA_WORKER_SCRIPT.contains("def _wrap_user_rpc_script("));
+    assert!(FRIDA_WORKER_SCRIPT.contains("__omsBoundResult("));
+    assert!(FRIDA_WORKER_SCRIPT.contains("new WeakSet()"));
+    assert!(!FRIDA_WORKER_SCRIPT.contains(".__omsBounded"));
+    assert!(FRIDA_WORKER_SCRIPT.contains("defineProperty(obj, prop, desc)"));
+    assert!(FRIDA_WORKER_SCRIPT.contains("setPrototypeOf()"));
+    assert!(FRIDA_WORKER_SCRIPT.contains("Object.defineProperty(rpc, 'exports'"));
+    assert!(FRIDA_WORKER_SCRIPT.contains("Promise.resolve(out).then("));
+    assert!(FRIDA_WORKER_SCRIPT.contains("def _check_result_bounds("));
+    assert!(FRIDA_WORKER_SCRIPT.contains("PINNED_FRIDA_DEPENDENCY = \"frida==17.17.0\""));
 }

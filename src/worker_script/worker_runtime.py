@@ -1,49 +1,3 @@
-class WorkerError(Exception):
-    """Operational failure reported to the host without a traceback."""
-
-
-class FrameLimitError(WorkerError):
-    """Raised when an inbound or outbound NDJSON frame exceeds configured byte limits."""
-
-
-def _bounded_json_dumps(value: Any, max_bytes: int) -> str:
-    encoder = json.JSONEncoder(default=str, separators=(",", ":"))
-    chunks: list[str] = []
-    total_bytes = 0
-    for chunk in encoder.iterencode(value):
-        chunk_bytes = len(chunk.encode("utf-8"))
-        total_bytes += chunk_bytes
-        if total_bytes > max_bytes:
-            raise FrameLimitError(f"serialized JSON exceeded {max_bytes} byte cap")
-        chunks.append(chunk)
-    return "".join(chunks)
-
-
-def _check_json_depth(value: Any, max_depth: int, depth: int = 0) -> None:
-    if depth > max_depth:
-        raise WorkerError(f"call_args nesting depth exceeds cap {max_depth}")
-    if isinstance(value, list):
-        for item in value:
-            _check_json_depth(item, max_depth, depth + 1)
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise WorkerError("call_args object keys must be strings")
-            _check_json_depth(item, max_depth, depth + 1)
-
-
-def _validate_call_args(args: Any) -> list[Any]:
-    if args is None:
-        return []
-    if not isinstance(args, list):
-        raise WorkerError("call args must be a JSON array")
-    if len(args) > HARD_MAX_CALL_ARGS:
-        raise WorkerError(f"call args count {len(args)} exceeds cap {HARD_MAX_CALL_ARGS}")
-    _check_json_depth(args, HARD_MAX_CALL_ARG_DEPTH)
-    _bounded_json_dumps(args, HARD_MAX_CALL_ARGS_BYTES)
-    return args
-
-
 def _canonical_remote_origin(raw: str) -> str | None:
     trimmed = raw.strip()
     if not trimmed:
@@ -55,7 +9,9 @@ def _canonical_remote_origin(raw: str) -> str | None:
             break
     else:
         authority = lower
-    if not authority or any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in "/\\?#" or ch == "@" for ch in authority):
+    if not authority or any(
+        ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in "/\\?#" or ch == "@" for ch in authority
+    ):
         return None
     if authority.startswith("["):
         close = authority.find("]")
@@ -260,12 +216,40 @@ class SessionRecord:
         self.pending_resume = False
 
 
+class PendingSpawn:
+    """Cancellation-safe tracker for an in-flight `spawn` handshake across `device.spawn`,
+    `device.attach`, and eager agent installation."""
+
+    def __init__(self, request_id: str, device_key: str, program: str) -> None:
+        self.request_id = request_id
+        self.device_key = device_key
+        self.program = program
+        self.lock = threading.Lock()
+        self.cancelled = threading.Event()
+        self.done = threading.Event()
+        self.cleanup_done = threading.Event()
+        self.device: Any = None
+        self.pid: int | None = None
+        self.identity: ProcessIdentity | None = None
+        self.pidfd: int | None = None
+        self.session: Any = None
+        self.record: SessionRecord | None = None
+        self.cleanup_started = False
+        self.cleaned = False
+        self.cleaned_pid: int | None = None
+        self.promoted = False
+
+
 class WorkerBase:
     def __init__(self) -> None:
         self._stdout_lock = threading.Lock()
         self._state_lock = threading.RLock()
         self._sessions: dict[str, SessionRecord] = {}
         self._script_owner: dict[str, str] = {}
+        self._pending_spawns: dict[str, PendingSpawn] = {}
+        self._pending_spawn_order: deque[str] = deque()
+        self._cancelled_requests: set[str] = set()
+        self._shutting_down = threading.Event()
         self._messages: deque[tuple[dict[str, Any], int]] = deque()
         self._buffered_bytes = 0
         self._dropped = 0
@@ -273,7 +257,6 @@ class WorkerBase:
         self._counter = 0
         self._devices_by_id: dict[str, Any] = {}
         self._output_hooked: set[str] = set()
-        self._cleaned_up = False
         self._max_frame_bytes = _env_int(
             "OMS_FRIDA_MAX_FRAME_BYTES", HARD_MAX_FRAME_BYTES, 1024, HARD_MAX_FRAME_BYTES
         )
@@ -304,6 +287,15 @@ class WorkerBase:
             1,
             HARD_MAX_SCRIPT_SOURCE_BYTES,
         )
+        configured_rpc_cap = _env_int(
+            "OMS_FRIDA_MAX_RPC_RESULT_BYTES",
+            HARD_MAX_RPC_RESULT_BYTES,
+            256,
+            HARD_MAX_RPC_RESULT_BYTES,
+        )
+        self._max_rpc_result_bytes = min(
+            configured_rpc_cap, max(256, self._max_frame_bytes - 512)
+        )
         self._allow_network = _env_bool("OMS_FRIDA_ALLOW_NETWORK", True)
         self._worker_generation = _env_int("OMS_FRIDA_WORKER_GENERATION", 0, 0, (1 << 63) - 1)
         raw_allowed_dev = (os.environ.get("OMS_FRIDA_ALLOWED_DEVICE") or "").strip()
@@ -311,12 +303,35 @@ class WorkerBase:
             _normalize_device_key(raw_allowed_dev) if raw_allowed_dev else None
         )
 
+    def _verify_pinned_frida_version(self) -> None:
+        actual = str(getattr(frida, "__version__", "")).strip()
+        if actual != PINNED_FRIDA_VERSION:
+            raise WorkerError(
+                f"unsupported Frida runtime version '{actual}' (requires {PINNED_FRIDA_DEPENDENCY})"
+            )
+
     def _next_id(self, prefix: str) -> str:
         with self._state_lock:
             self._counter += 1
             if self._worker_generation > 0:
                 return f"{prefix}-g{self._worker_generation}-{self._counter}"
             return f"{prefix}-p{os.getpid()}-{self._counter}"
+
+    def _register_pending_spawn(
+        self, request_id: str, device_key: str, program: str
+    ) -> PendingSpawn:
+        pending = PendingSpawn(request_id, device_key, program)
+        with self._state_lock:
+            self._pending_spawns[request_id] = pending
+            self._pending_spawn_order.append(request_id)
+            while len(self._pending_spawn_order) > 64:
+                oldest_id = self._pending_spawn_order[0]
+                oldest = self._pending_spawns.get(oldest_id)
+                if oldest is not None and not oldest.done.is_set():
+                    break
+                self._pending_spawn_order.popleft()
+                self._pending_spawns.pop(oldest_id, None)
+        return pending
 
     def _emit_line(self, line: str) -> None:
         with self._stdout_lock:
@@ -485,6 +500,35 @@ class WorkerBase:
             proc_start_ticks=proc_start_ticks,
         )
 
+    def _identity_from_dict(
+        self, expected: dict[str, Any] | None, fallback_pid: int
+    ) -> ProcessIdentity | None:
+        if not isinstance(expected, dict):
+            return None
+        pid_val = int(expected.get("pid") or fallback_pid)
+        name = str(expected.get("name") or pid_val)
+        exe_path = expected.get("executablePath")
+        if exe_path is not None:
+            exe_path = str(exe_path)
+        start_time = expected.get("startTime")
+        if start_time is not None:
+            start_time = str(start_time)
+        raw_uid = expected.get("uid")
+        uid_val = int(raw_uid) if isinstance(raw_uid, int) else None
+        proc_ticks = (
+            start_time
+            if isinstance(start_time, str) and start_time.startswith("linux-ticks:")
+            else None
+        )
+        return ProcessIdentity(
+            pid=pid_val,
+            name=name,
+            executable_path=exe_path,
+            start_time=start_time,
+            uid=uid_val,
+            proc_start_ticks=proc_ticks,
+        )
+
     def _capture_process_identity(
         self,
         device: Any,
@@ -594,14 +638,16 @@ class WorkerBase:
         pid: int,
         pinned: ProcessIdentity | None,
         pidfd: int | None,
+        verify_before_pidfd_kill: bool = False,
     ) -> None:
         if _pidfd_has_exited(pidfd):
             _close_pidfd(pidfd)
             return
-        if _try_pidfd_sigkill(pidfd):
+        if not verify_before_pidfd_kill and _try_pidfd_sigkill(pidfd):
             _close_pidfd(pidfd)
             return
-        if pinned is None or not pinned.has_stable_anchor(pidfd):
+        anchor_pidfd = None if verify_before_pidfd_kill else pidfd
+        if pinned is None or not pinned.has_stable_anchor(anchor_pidfd):
             _close_pidfd(pidfd)
             raise WorkerError(
                 f"refusing kill: stable process identity is not pinned for pid {pid}"
@@ -641,6 +687,13 @@ class WorkerBase:
             raise WorkerError(
                 f"refusing kill: process uid changed for pid {pid} (PID reuse detected)"
             )
+        if verify_before_pidfd_kill:
+            if _pidfd_has_exited(pidfd):
+                _close_pidfd(pidfd)
+                return
+            if _try_pidfd_sigkill(pidfd):
+                _close_pidfd(pidfd)
+                return
         try:
             device.kill(pid)
         finally:
@@ -653,6 +706,108 @@ class WorkerBase:
         pidfd = record.pidfd
         record.pidfd = None
         self._kill_pid_verified(device, record.device_id, record.pid, record.identity, pidfd)
+
+    def _cleanup_pending_spawn(
+        self, pending: PendingSpawn, wait_secs: float = 0.0
+    ) -> int | None:
+        already_started = False
+        with pending.lock:
+            if pending.cleanup_started:
+                already_started = True
+            elif pending.promoted:
+                rec = pending.record
+                if rec is None or not rec.pending_resume or rec.detached:
+                    return None
+                pending.cleanup_started = True
+                pid = rec.pid
+                record = rec
+                session = None
+                device = None
+                device_key = pending.device_key
+                identity = None
+                pidfd = None
+            else:
+                if pending.pid is None:
+                    return None
+                pending.cleanup_started = True
+                pid = pending.pid
+                record = pending.record
+                session = pending.session
+                device = pending.device
+                device_key = pending.device_key
+                identity = pending.identity
+                pidfd = pending.pidfd
+                pending.pidfd = None
+
+        if already_started:
+            if not pending.cleanup_done.is_set() and wait_secs > 0.0:
+                pending.cleanup_done.wait(timeout=wait_secs)
+            with pending.lock:
+                return pending.cleaned_pid
+
+        kill_succeeded = False
+        try:
+            if record is not None:
+                kill_succeeded = self._cleanup_session_record(record, "spawn cancelled")
+                with self._state_lock:
+                    self._sessions.pop(record.id, None)
+            else:
+                if device is not None:
+                    try:
+                        self._kill_pid_verified(device, device_key, pid, identity, pidfd)
+                        kill_succeeded = True
+                    except Exception:
+                        _close_pidfd(pidfd)
+                else:
+                    _close_pidfd(pidfd)
+                if session is not None:
+                    try:
+                        session.detach()
+                    except Exception:
+                        pass
+
+            if kill_succeeded:
+                with pending.lock:
+                    pending.cleaned = True
+                    pending.cleaned_pid = pid
+                self._emit(
+                    {"event": "spawn_cleaned", "requestId": pending.request_id, "pid": pid}
+                )
+                return pid
+            return None
+        finally:
+            pending.cleanup_done.set()
+
+    def _cleanup_all_pending_spawns(self, wait_secs: float = 0.0) -> list[int]:
+        with self._state_lock:
+            spawns = list(self._pending_spawns.values())
+        deadline = time.monotonic() + max(0.0, wait_secs)
+        cleaned: list[int] = []
+        for pending in spawns:
+            pending.cancelled.set()
+            pid = self._cleanup_pending_spawn(pending, wait_secs=0.0)
+            if pid is not None and pid not in cleaned:
+                cleaned.append(pid)
+        if wait_secs > 0.0:
+            for pending in spawns:
+                if pending.cleanup_started and not pending.cleanup_done.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    pending.cleanup_done.wait(timeout=remaining)
+                elif not pending.done.is_set() and not pending.cleanup_started and not pending.promoted:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    pending.done.wait(timeout=remaining)
+                    self._cleanup_pending_spawn(
+                        pending, wait_secs=max(0.0, deadline - time.monotonic())
+                    )
+                with pending.lock:
+                    done_pid = pending.cleaned_pid
+                if done_pid is not None and done_pid not in cleaned:
+                    cleaned.append(done_pid)
+        return cleaned
 
     def _hook_output(self, device: Any, device_key: str) -> None:
         if device_key in self._output_hooked:
@@ -766,7 +921,7 @@ class WorkerBase:
             info["origin"] = origin
         return info
 
-    def _cleanup_session_record(self, record: SessionRecord, detach_reason: str) -> None:
+    def _cleanup_session_record(self, record: SessionRecord, detach_reason: str) -> bool:
         was_pending_spawn = bool(record.spawned and record.pending_resume and not record.detached)
         for script_record in list(record.scripts.values()):
             try:
@@ -780,12 +935,13 @@ class WorkerBase:
                 pass
         # Kill still-suspended spawns BEFORE detaching the session so `on_detached` does not close
         # `record.pidfd` prematurely and a ptrace-stopped target cannot resume before termination.
+        kill_succeeded = True
         if was_pending_spawn:
             record.pending_resume = False
             try:
                 self._kill_verified_record(record, verify_first=False)
             except Exception:
-                pass
+                kill_succeeded = False
         if not record.detached:
             try:
                 record.session.detach()
@@ -801,12 +957,10 @@ class WorkerBase:
             old_pidfd = record.pidfd
             record.pidfd = None
         _close_pidfd(old_pidfd)
+        return kill_succeeded
 
     def _cleanup_all_sessions(self) -> None:
         with self._state_lock:
-            if self._cleaned_up:
-                return
-            self._cleaned_up = True
-            records = list(self._sessions.values())
+            records = [rec for rec in self._sessions.values() if not rec.detached]
         for record in records:
             self._cleanup_session_record(record, "worker shutdown")

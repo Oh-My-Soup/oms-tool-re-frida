@@ -8,13 +8,14 @@ mod ops;
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use oms_sdk::{CancelSignal, Clock, FixedClock};
 use serde_json::{Value, json};
+use tokio::sync::Barrier;
 
 use self::ops::{
     cleanup_pending_spawns, encode_err, op_attach, op_call, op_detach, op_eval, op_exports,
@@ -84,6 +85,7 @@ pub(super) struct MockInner {
     pub(super) killed_pids: Vec<u32>,
     pub(super) recorded: Vec<RecordedWorkerRequest>,
     pub(super) op_delay: BTreeMap<String, Duration>,
+    pub(super) op_barrier: BTreeMap<String, (Arc<Barrier>, Option<Arc<Barrier>>)>,
     pub(super) op_error: BTreeMap<String, String>,
     pub(super) clock: FixedClock,
 }
@@ -143,7 +145,7 @@ impl Default for MockInner {
         Self {
             running: false,
             generation: 0,
-            frida_version: "17.17.0-mock".to_owned(),
+            frida_version: "17.17.0".to_owned(),
             python: "/usr/bin/python3".to_owned(),
             devices: vec![
                 FridaDeviceInfo {
@@ -216,6 +218,7 @@ impl Default for MockInner {
             killed_pids: Vec::new(),
             recorded: Vec::new(),
             op_delay: BTreeMap::new(),
+            op_barrier: BTreeMap::new(),
             op_error: BTreeMap::new(),
             clock: FixedClock::new(1_700_000_000_000),
         }
@@ -330,6 +333,27 @@ impl MockFridaWorkerTransport {
     pub fn clear_op_delay(&self, op: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.op_delay.remove(op);
+    }
+
+    /// Synchronize `op` using deterministic [`Barrier`]s instead of timing sleeps:
+    /// - `entered` is awaited as soon as `request(op, ...)` begins (after supervisor locks and
+    ///   reservations are acquired);
+    /// - `release` (when `Some`) holds `request(op, ...)` in flight until the test releases it
+    ///   (while honoring `timeout` and `cancel`).
+    pub fn set_op_barrier(
+        &self,
+        op: impl Into<String>,
+        entered: Arc<Barrier>,
+        release: Option<Arc<Barrier>>,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.op_barrier.insert(op.into(), (entered, release));
+    }
+
+    /// Clear any deterministic synchronization barrier registered on `op`.
+    pub fn clear_op_barrier(&self, op: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.op_barrier.remove(op);
     }
 
     /// Inject a worker operational failure on `op`.
@@ -475,10 +499,47 @@ impl FridaWorkerTransport for MockFridaWorkerTransport {
                 "frida `{op}` cancelled before dispatch"
             )));
         }
-        let delay = {
+        let (delay, barrier) = {
             let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            inner.op_delay.get(op).copied()
+            (
+                inner.op_delay.get(op).copied(),
+                inner.op_barrier.get(op).cloned(),
+            )
         };
+        if let Some((entered, release)) = barrier {
+            let mut cancel_watch = cancel.clone();
+            tokio::select! {
+                biased;
+                () = cancel_watch.cancelled() => {
+                    return Err(FridaError::Cancelled(format!("frida `{op}` cancelled")));
+                }
+                timed = tokio::time::timeout(timeout, entered.wait()) => {
+                    if timed.is_err() {
+                        return Err(FridaError::TimedOut(format!(
+                            "frida `{op}` timed out after {}ms",
+                            timeout.as_millis()
+                        )));
+                    }
+                }
+            }
+            if let Some(release_barrier) = release {
+                let mut cancel_watch = cancel.clone();
+                tokio::select! {
+                    biased;
+                    () = cancel_watch.cancelled() => {
+                        return Err(FridaError::Cancelled(format!("frida `{op}` cancelled")));
+                    }
+                    timed = tokio::time::timeout(timeout, release_barrier.wait()) => {
+                        if timed.is_err() {
+                            return Err(FridaError::TimedOut(format!(
+                                "frida `{op}` timed out after {}ms",
+                                timeout.as_millis()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(sleep_for) = delay {
             let mut cancel_watch = cancel.clone();
             let sleep_fut = tokio::time::sleep(sleep_for);

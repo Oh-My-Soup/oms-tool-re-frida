@@ -2,48 +2,51 @@
 //! [`oms_confinement::spawn_confined_with_stdio`] / [`oms_confinement::spawn_clean_env`].
 //!
 //! Manages a private worker script directory, clean environment, pre-allocation bounded NDJSON
-//! framing (both inbound and outbound), handshake protocol/version verification, monotonic worker
-//! generation tracking, asynchronous event ring buffer, per-request RPC deadlines, cooperative
-//! cancellation, and deterministic process-tree termination on timeout, shutdown, or `Drop`.
+//! framing (both inbound and outbound), exact pinned-version handshake verification, monotonic
+//! worker generation tracking, asynchronous event ring buffer, per-request RPC deadlines,
+//! cancellation-safe spawn handshake & suspended-PID cleanup (out-of-band `cancel` + graceful
+//! shutdown + orphan recovery before hard `SIGKILL`), and deterministic process-tree termination.
+
+mod confinement;
+mod connection;
 
 use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use async_trait::async_trait;
-use oms_confinement::{
-    ConfinedChild, ConfinementPolicy, ProcessTree, ResourceLimits, StdioConfig, StdioMode,
-    default_search_path, spawn_clean_env, spawn_confined_with_stdio,
-};
-use oms_platform_user::{canonicalize, private};
+use oms_confinement::{StdioConfig, StdioMode, spawn_clean_env, spawn_confined_with_stdio};
 use oms_sdk::CancelSignal;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::{Mutex as AsyncMutex, oneshot},
-    task::AbortHandle,
+    io::{AsyncRead, AsyncWrite},
+    sync::Mutex as AsyncMutex,
 };
 
+pub use self::confinement::build_worker_confinement_policy;
+use self::{
+    confinement::{
+        build_worker_confinement_policy_with_generation, effective_worker_env,
+        materialize_private_worker_script, resolve_worker_python,
+    },
+    connection::{
+        BoxAsyncWrite, InFlightSpawnState, StreamConnectContext, SupervisedProcess,
+        WorkerConnection, connect_over_streams,
+    },
+};
 use crate::{
     error::FridaError,
     policy::{FridaExecutionMode, FridaToolConfig},
-    supervisor::{
-        FridaWorkerTransport,
-        protocol::{
-            BoundedEventRing, WorkerInboundFrame, WorkerRequestFrame, parse_worker_frame,
-            read_bounded_ndjson_line, validate_worker_ready_info,
-        },
-    },
+    supervisor::FridaWorkerTransport,
     types::{
-        DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_SCAN_BYTES, DEFAULT_MAX_SCRIPT_SOURCE_BYTES,
-        DEFAULT_MAX_WRITE_BYTES, FridaWorkerLiveState, WorkerReadyInfo,
+        DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_RPC_RESULT_BYTES, DEFAULT_MAX_SCAN_BYTES,
+        DEFAULT_MAX_SCRIPT_SOURCE_BYTES, DEFAULT_MAX_WRITE_BYTES, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        FridaWorkerLiveState, WorkerReadyInfo,
     },
-    worker_script::FRIDA_WORKER_SCRIPT,
 };
 
 const WORKER_STDIO: StdioConfig = StdioConfig::Custom {
@@ -52,155 +55,7 @@ const WORKER_STDIO: StdioConfig = StdioConfig::Custom {
     stderr: StdioMode::Null,
 };
 
-static WORKER_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 static WORKER_GENERATION_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
-type PendingMap = BTreeMap<String, oneshot::Sender<Result<serde_json::Value, FridaError>>>;
-
-enum SupervisedProcess {
-    Confined(ConfinedChild),
-    CleanEnv(ProcessTree),
-    ConnectedOnly,
-}
-
-impl SupervisedProcess {
-    async fn kill_and_reap(&mut self) {
-        match self {
-            Self::Confined(child) => drop(child.kill_tree().await),
-            Self::CleanEnv(tree) => drop(tree.kill().await),
-            Self::ConnectedOnly => {}
-        }
-    }
-}
-
-struct WorkerConnection {
-    generation: u64,
-    max_frame_bytes: usize,
-    writer: AsyncMutex<BoxAsyncWrite>,
-    pending: Arc<Mutex<PendingMap>>,
-    events: Arc<Mutex<BoundedEventRing>>,
-    alive: Arc<AtomicBool>,
-    request_counter: AtomicU64,
-    ready: WorkerReadyInfo,
-    process: AsyncMutex<SupervisedProcess>,
-    reader_task: AbortHandle,
-    worker_dir: Option<PathBuf>,
-}
-
-impl WorkerConnection {
-    fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
-    }
-
-    async fn send_request(
-        &self,
-        op: &str,
-        params: serde_json::Value,
-        timeout: Duration,
-        cancel: &CancelSignal,
-    ) -> Result<serde_json::Value, FridaError> {
-        if cancel.is_cancelled() {
-            return Err(FridaError::Cancelled(format!(
-                "frida `{op}` cancelled before dispatch"
-            )));
-        }
-        let seq = self.request_counter.fetch_add(1, Ordering::Relaxed);
-        let req_id = format!("req-{seq}");
-        let frame = WorkerRequestFrame::new(req_id.clone(), op, params)?;
-        let encoded = frame.encode_ndjson_line_bounded(self.max_frame_bytes)?;
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            pending.insert(req_id.clone(), reply_tx);
-        }
-
-        let write_result = {
-            let mut writer = self.writer.lock().await;
-            let write_res = writer.write_all(&encoded).await;
-            match write_res {
-                Ok(()) => writer.flush().await,
-                Err(error) => Err(error),
-            }
-        };
-        if let Err(error) = write_result {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            pending.remove(&req_id);
-            return Err(FridaError::TransportClosed(format!(
-                "failed writing `{op}` request to Frida worker: {error}"
-            )));
-        }
-
-        let mut cancel_watch = cancel.clone();
-        let outcome = tokio::select! {
-            biased;
-            () = cancel_watch.cancelled() => {
-                let mut pending = self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                pending.remove(&req_id);
-                return Err(FridaError::Cancelled(format!(
-                    "frida `{op}` cancelled while awaiting worker reply"
-                )));
-            }
-            timed = tokio::time::timeout(timeout, reply_rx) => timed,
-        };
-
-        match outcome {
-            Ok(Ok(result)) => result,
-            Ok(Err(_closed)) => Err(FridaError::TransportClosed(format!(
-                "frida worker exited before replying to `{op}`"
-            ))),
-            Err(_elapsed) => {
-                let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                pending.remove(&req_id);
-                Err(FridaError::TimedOut(format!(
-                    "frida `{op}` timed out after {}ms",
-                    timeout.as_millis()
-                )))
-            }
-        }
-    }
-
-    async fn shutdown(&self, timeout: Duration) {
-        self.alive.store(false, Ordering::Release);
-        let never = CancelSignal::never();
-        drop(
-            self.send_request("shutdown", serde_json::json!({}), timeout, &never)
-                .await,
-        );
-        self.reader_task.abort();
-        let mut process = self.process.lock().await;
-        process.kill_and_reap().await;
-        fail_all_pending(&self.pending, "frida worker shut down");
-        if let Some(dir) = &self.worker_dir {
-            drop(std::fs::remove_dir_all(dir));
-        }
-    }
-
-    fn live_state(&self) -> FridaWorkerLiveState {
-        let events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
-        FridaWorkerLiveState {
-            running: self.is_alive(),
-            generation: self.generation,
-            frida_version: Some(self.ready.frida_version.clone()),
-            python: Some(self.ready.executable.clone()),
-            events_seen: events.events_seen(),
-            dropped_events: events.dropped_events(),
-        }
-    }
-}
-
-impl Drop for WorkerConnection {
-    fn drop(&mut self) {
-        self.reader_task.abort();
-        if let Some(dir) = &self.worker_dir {
-            drop(std::fs::remove_dir_all(dir));
-        }
-    }
-}
 
 /// Configuration for [`ConfinedStdioWorkerTransport`].
 #[derive(Debug, Clone)]
@@ -220,6 +75,8 @@ pub struct StdioWorkerConfig {
     pub max_scan_bytes: usize,
     pub max_write_bytes: usize,
     pub max_script_source_bytes: usize,
+    pub max_rpc_result_bytes: usize,
+    pub shutdown_timeout: Duration,
 }
 
 impl StdioWorkerConfig {
@@ -242,6 +99,8 @@ impl StdioWorkerConfig {
             max_scan_bytes: config.max_scan_bytes,
             max_write_bytes: config.max_write_bytes,
             max_script_source_bytes: config.max_script_source_bytes,
+            max_rpc_result_bytes: config.max_rpc_result_bytes,
+            shutdown_timeout: config.shutdown_timeout,
         }
     }
 
@@ -269,6 +128,8 @@ impl StdioWorkerConfig {
             max_scan_bytes: config.max_scan_bytes,
             max_write_bytes: config.max_write_bytes,
             max_script_source_bytes: config.max_script_source_bytes,
+            max_rpc_result_bytes: config.max_rpc_result_bytes,
+            shutdown_timeout: config.shutdown_timeout,
         }
     }
 
@@ -295,6 +156,8 @@ impl StdioWorkerConfig {
             max_scan_bytes: DEFAULT_MAX_SCAN_BYTES,
             max_write_bytes: DEFAULT_MAX_WRITE_BYTES,
             max_script_source_bytes: DEFAULT_MAX_SCRIPT_SOURCE_BYTES,
+            max_rpc_result_bytes: DEFAULT_MAX_RPC_RESULT_BYTES,
+            shutdown_timeout: Duration::from_secs(DEFAULT_SHUTDOWN_TIMEOUT_SECS),
         }
     }
 }
@@ -450,6 +313,32 @@ impl ConfinedStdioWorkerTransport {
         )
         .await
     }
+
+    async fn recover_orphan_spawn(&self, orphan: &InFlightSpawnState, grace: Duration) -> bool {
+        let never = CancelSignal::never();
+        let Ok(recovery_conn) = self.spawn_connection(grace, &never).await else {
+            return false;
+        };
+        let expected_identity = orphan
+            .process_identity
+            .as_ref()
+            .and_then(|ident| serde_json::to_value(ident).ok());
+        let cleaned = recovery_conn
+            .send_request(
+                "cleanup_spawn",
+                serde_json::json!({
+                    "device": orphan.device,
+                    "pid": orphan.pid,
+                    "expectedIdentity": expected_identity,
+                }),
+                grace,
+                &never,
+            )
+            .await
+            .is_ok();
+        recovery_conn.shutdown(Duration::from_secs(2)).await;
+        cleaned
+    }
 }
 
 #[async_trait]
@@ -465,7 +354,7 @@ impl FridaWorkerTransport for ConfinedStdioWorkerTransport {
                 return Ok(existing.ready.clone());
             }
             if let Some(dead) = guard.take() {
-                dead.shutdown(Duration::from_secs(1)).await;
+                dead.shutdown(self.config.shutdown_timeout).await;
             }
         }
         let conn = self.spawn_connection(timeout, cancel).await?;
@@ -495,15 +384,31 @@ impl FridaWorkerTransport for ConfinedStdioWorkerTransport {
                     FridaError::WorkerNotRunning("Frida worker is not started".to_owned())
                 })?
         };
-        let result = conn.send_request(op, params, timeout, cancel).await;
+        let (req_id, mut result) = conn.send_request_tracked(op, params, timeout, cancel).await;
         *self
             .last_live
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = conn.live_state();
 
+        if result.is_ok() {
+            conn.clear_tracked_spawn(&req_id);
+            return result;
+        }
+
+        // Cancellation-safe handshake before retiring the worker: on timeout or cancellation,
+        // send an out-of-band `cancel` control frame so an in-flight `device.spawn`, `attach`,
+        // or agent load cleans up and reports any suspended PID BEFORE graceful shutdown.
+        let cleanup_grace = self.config.shutdown_timeout.max(Duration::from_millis(250));
+        if matches!(
+            result,
+            Err(FridaError::TimedOut(_) | FridaError::Cancelled(_))
+        ) {
+            conn.cancel_inflight_request(&req_id, cleanup_grace).await;
+        }
+
         // Retire ONLY this connection instance (`Arc::ptr_eq`) on timeout, cancellation, or
         // transport/frame failure so a concurrently respawned worker is never torn down by an old
-        // call, and pending suspended spawns inside the worker are cleaned up on shutdown.
+        // call, and pending suspended spawns inside the worker are cleaned up on graceful shutdown.
         if matches!(
             result,
             Err(FridaError::TimedOut(_)
@@ -523,12 +428,28 @@ impl FridaWorkerTransport for ConfinedStdioWorkerTransport {
                 }
             };
             if let Some(active) = retired {
-                active.shutdown(Duration::from_secs(1)).await;
+                active.shutdown(cleanup_grace).await;
                 let mut live = self
                     .last_live
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 live.running = false;
+            }
+        }
+
+        // If `spawn` reported a suspended PID via `spawn_created` and neither `cancel` nor
+        // `shutdown` confirmed cleanup (e.g., worker crashed or wedged in C), run verified orphan
+        // recovery on a fresh worker before surfacing any uncleaned PID to the caller.
+        if op == "spawn" {
+            if let Some(orphan) = conn.take_uncleaned_spawn(&req_id) {
+                let recovered = if conn.connected_only {
+                    false
+                } else {
+                    self.recover_orphan_spawn(&orphan, cleanup_grace).await
+                };
+                if !recovered {
+                    result = annotate_uncleaned_spawn_error(result, &orphan);
+                }
             }
         }
         result
@@ -558,319 +479,19 @@ impl FridaWorkerTransport for ConfinedStdioWorkerTransport {
     }
 }
 
-struct StreamConnectContext<'a> {
-    generation: u64,
-    process: SupervisedProcess,
-    worker_dir: Option<PathBuf>,
-    config: &'a StdioWorkerConfig,
-    last_live: Arc<Mutex<FridaWorkerLiveState>>,
-    handshake_timeout: Duration,
-    cancel: &'a CancelSignal,
-}
-
-async fn connect_over_streams<R>(
-    writer: BoxAsyncWrite,
-    reader: R,
-    ctx: StreamConnectContext<'_>,
-) -> Result<Arc<WorkerConnection>, FridaError>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let events = Arc::new(Mutex::new(BoundedEventRing::new(
-        ctx.config.max_buffered_messages,
-        ctx.config.max_buffered_event_bytes,
-    )));
-    let alive = Arc::new(AtomicBool::new(true));
-    let max_frame_bytes = ctx.config.max_frame_bytes;
-    let generation = ctx.generation;
-
-    let reader_pending = Arc::clone(&pending);
-    let reader_events = Arc::clone(&events);
-    let reader_alive = Arc::clone(&alive);
-    let shared_live_state = Arc::clone(&ctx.last_live);
-    let reader_handle = tokio::spawn(async move {
-        let mut buffered = BufReader::new(reader);
-        loop {
-            match read_bounded_ndjson_line(&mut buffered, max_frame_bytes).await {
-                Ok(Some(line)) => match parse_worker_frame(&line) {
-                    WorkerInboundFrame::Response {
-                        id,
-                        ok,
-                        result,
-                        error,
-                    } => {
-                        let sender = {
-                            let mut map = reader_pending
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            map.remove(&id)
-                        };
-                        if let Some(tx) = sender {
-                            let reply = if ok {
-                                Ok(result.unwrap_or(serde_json::Value::Null))
-                            } else {
-                                Err(FridaError::WorkerOperation(
-                                    error
-                                        .unwrap_or_else(|| "unknown Frida worker error".to_owned()),
-                                ))
-                            };
-                            drop(tx.send(reply));
-                        }
-                    }
-                    WorkerInboundFrame::Event { record, .. } => {
-                        let mut ring = reader_events.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(rec) = record {
-                            ring.push(rec);
-                        } else {
-                            ring.record_seen();
-                        }
-                    }
-                    WorkerInboundFrame::Noise => {}
-                },
-                Ok(None) => {
-                    reader_alive.store(false, Ordering::Release);
-                    shared_live_state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .running = false;
-                    fail_all_pending(&reader_pending, "Frida worker stdout closed (EOF)");
-                    break;
-                }
-                Err(error) => {
-                    reader_alive.store(false, Ordering::Release);
-                    shared_live_state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .running = false;
-                    fail_all_pending(&reader_pending, &error.to_string());
-                    break;
-                }
-            }
-        }
+fn annotate_uncleaned_spawn_error(
+    result: Result<serde_json::Value, FridaError>,
+    orphan: &InFlightSpawnState,
+) -> Result<serde_json::Value, FridaError> {
+    let suffix = format!(
+        " (unconfirmed suspended spawn pid {} on device `{}`)",
+        orphan.pid, orphan.device
+    );
+    result.map_err(|err| match err {
+        FridaError::TimedOut(msg) => FridaError::TimedOut(format!("{msg}{suffix}")),
+        FridaError::Cancelled(msg) => FridaError::Cancelled(format!("{msg}{suffix}")),
+        FridaError::TransportClosed(msg) => FridaError::TransportClosed(format!("{msg}{suffix}")),
+        FridaError::WorkerOperation(msg) => FridaError::WorkerOperation(format!("{msg}{suffix}")),
+        other => other,
     })
-    .abort_handle();
-
-    let mut provisional = WorkerConnection {
-        generation,
-        max_frame_bytes,
-        writer: AsyncMutex::new(writer),
-        pending,
-        events,
-        alive,
-        request_counter: AtomicU64::new(1),
-        ready: WorkerReadyInfo {
-            protocol: 1,
-            frida_version: String::new(),
-            python: String::new(),
-            executable: String::new(),
-        },
-        process: AsyncMutex::new(ctx.process),
-        reader_task: reader_handle,
-        worker_dir: ctx.worker_dir,
-    };
-
-    let ping_val = match provisional
-        .send_request(
-            "ping",
-            serde_json::json!({}),
-            ctx.handshake_timeout,
-            ctx.cancel,
-        )
-        .await
-    {
-        Ok(value) => value,
-        Err(error) => {
-            provisional.shutdown(Duration::from_secs(1)).await;
-            return Err(error);
-        }
-    };
-
-    let ready: WorkerReadyInfo = match serde_json::from_value(ping_val) {
-        Ok(info) => info,
-        Err(error) => {
-            provisional.shutdown(Duration::from_secs(1)).await;
-            return Err(FridaError::WorkerProtocol(format!(
-                "invalid ping handshake payload from worker: {error}"
-            )));
-        }
-    };
-    if let Err(error) = validate_worker_ready_info(&ready) {
-        provisional.shutdown(Duration::from_secs(1)).await;
-        return Err(error);
-    }
-    provisional.ready = ready;
-    Ok(Arc::new(provisional))
-}
-
-fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, reason: &str) {
-    let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
-    let drained: Vec<_> = std::mem::take(&mut *map).into_values().collect();
-    drop(map);
-    for sender in drained {
-        drop(sender.send(Err(FridaError::TransportClosed(reason.to_owned()))));
-    }
-}
-
-fn effective_worker_env(
-    config: &StdioWorkerConfig,
-    generation: Option<u64>,
-) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = config
-        .allowed_env
-        .iter()
-        .filter(|(key, _)| !key.starts_with("OMS_FRIDA_"))
-        .cloned()
-        .collect();
-    if let Some(gen_id) = generation {
-        env.push(("OMS_FRIDA_WORKER_GENERATION".to_owned(), gen_id.to_string()));
-    }
-    env.push((
-        "OMS_FRIDA_MAX_FRAME_BYTES".to_owned(),
-        config.max_frame_bytes.to_string(),
-    ));
-    env.push((
-        "OMS_FRIDA_MAX_BUFFERED_MESSAGES".to_owned(),
-        config.max_buffered_messages.to_string(),
-    ));
-    env.push((
-        "OMS_FRIDA_MAX_BUFFERED_EVENT_BYTES".to_owned(),
-        config.max_buffered_event_bytes.to_string(),
-    ));
-    env.push((
-        "OMS_FRIDA_MAX_READ_BYTES".to_owned(),
-        config.max_read_bytes.to_string(),
-    ));
-    env.push((
-        "OMS_FRIDA_MAX_SCAN_BYTES".to_owned(),
-        config.max_scan_bytes.to_string(),
-    ));
-    env.push((
-        "OMS_FRIDA_MAX_WRITE_BYTES".to_owned(),
-        config.max_write_bytes.to_string(),
-    ));
-    env.push((
-        "OMS_FRIDA_MAX_SCRIPT_SOURCE_BYTES".to_owned(),
-        config.max_script_source_bytes.to_string(),
-    ));
-    env.push((
-        "OMS_FRIDA_ALLOW_NETWORK".to_owned(),
-        if config.allow_network { "1" } else { "0" }.to_owned(),
-    ));
-    if let Some(ref allowed_dev) = config.allowed_remote_device {
-        env.push(("OMS_FRIDA_ALLOWED_DEVICE".to_owned(), allowed_dev.clone()));
-    }
-    env
-}
-
-/// Build the [`ConfinementPolicy`] used to spawn the Frida Python worker subprocess.
-pub fn build_worker_confinement_policy(
-    python_exec: &Path,
-    worker_dir: &Path,
-    config: &StdioWorkerConfig,
-) -> Result<ConfinementPolicy, FridaError> {
-    build_worker_confinement_policy_with_generation(python_exec, worker_dir, config, None)
-}
-
-fn build_worker_confinement_policy_with_generation(
-    python_exec: &Path,
-    worker_dir: &Path,
-    config: &StdioWorkerConfig,
-    generation: Option<u64>,
-) -> Result<ConfinementPolicy, FridaError> {
-    let canonical_python = canonicalize(python_exec).map_err(|error| {
-        FridaError::Io(format!(
-            "failed canonicalizing Python executable `{}`: {error}",
-            python_exec.display()
-        ))
-    })?;
-
-    let mut rlimits = ResourceLimits::read_only_default();
-    rlimits.max_open_files = Some(128);
-    rlimits.max_address_space_bytes = Some(2 * 1024 * 1024 * 1024);
-
-    let mut policy =
-        ConfinementPolicy::new(canonical_python, config.authorization_domain_id.clone())
-            .with_read_only_path(worker_dir)
-            .with_allow_network(config.allow_network)
-            .with_allow_unix_sockets(config.allow_unix_sockets)
-            .with_allow_subprocess(false)
-            .with_allow_standard_devices(true)
-            .with_rlimits(rlimits)
-            .with_allowed_env(effective_worker_env(config, generation));
-
-    if config.workspace_dir.is_dir() {
-        let canonical_ws = canonicalize(&config.workspace_dir).map_err(|error| {
-            FridaError::WorkspaceViolation(format!(
-                "failed canonicalizing workspace directory `{}`: {error}",
-                config.workspace_dir.display()
-            ))
-        })?;
-        policy = policy
-            .with_read_only_path(&canonical_ws)
-            .with_working_dir(&canonical_ws);
-    }
-
-    policy.validate()?;
-    Ok(policy)
-}
-
-fn materialize_private_worker_script() -> Result<(PathBuf, PathBuf), FridaError> {
-    let seq = WORKER_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("oms-frida-worker-{pid}-{seq}"));
-    private::create_trusted_dir(&dir).map_err(|error| {
-        FridaError::Io(format!(
-            "failed creating private Frida worker directory `{}`: {error}",
-            dir.display()
-        ))
-    })?;
-    let script_path = dir.join("worker.py");
-    private::replace_file(&script_path, FRIDA_WORKER_SCRIPT.as_bytes()).map_err(|error| {
-        drop(std::fs::remove_dir_all(&dir));
-        FridaError::Io(format!(
-            "failed writing private Frida worker script `{}`: {error}",
-            script_path.display()
-        ))
-    })?;
-    Ok((dir, script_path))
-}
-
-fn resolve_worker_python(explicit: Option<&Path>) -> Result<PathBuf, FridaError> {
-    if let Some(path) = explicit {
-        if path.is_file() {
-            return canonicalize(path).map_err(|error| {
-                FridaError::Io(format!(
-                    "configured Frida Python `{}` cannot be resolved: {error}",
-                    path.display()
-                ))
-            });
-        }
-        return Err(FridaError::NotFound(format!(
-            "configured Frida Python executable `{}` does not exist",
-            path.display()
-        )));
-    }
-
-    let candidates: &[&str] = if cfg!(windows) {
-        &["python.exe", "python3.exe"]
-    } else {
-        &["python3", "python"]
-    };
-    let search_path = default_search_path();
-    for dir in std::env::split_paths(&search_path) {
-        for name in candidates {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                if let Ok(resolved) = canonicalize(&candidate) {
-                    return Ok(resolved);
-                }
-            }
-        }
-    }
-
-    Err(FridaError::NotFound(
-        "no Python 3 interpreter found in sanitized search PATH; configure `python_executable`"
-            .to_owned(),
-    ))
 }

@@ -28,15 +28,18 @@ use oms_tool_re_frida::{
     FRIDA_READONLY_ACTIONS, FRIDA_TOOL_ID, FRIDA_WORKER_HANDLE, FridaAction, FridaAttachTargetRule,
     FridaMemoryRead, FridaMessageKind, FridaTool, FridaToolConfig, FridaWorkerSupervisor,
     FridaWorkerTransport, HARD_MAX_READ_BYTES, MODULE_ID, MODULE_VERSION, MemoryRedactor,
-    MockFridaWorkerTransport, REDACTED_PLACEHOLDER, StdioWorkerConfig, WORKSPACE_ROOT_HANDLE,
-    build_rpc_server, build_worker_confinement_policy, classify_frida_action,
-    default_sanitized_frida_env, frida_attach_handle, frida_kill_handle, frida_spawn_target_id,
-    module_manifest_toml,
+    MockFridaWorkerTransport, REDACTED_PLACEHOLDER, StdioWorkerConfig, UNCONFINED_MODULE_ID,
+    WORKSPACE_ROOT_HANDLE, build_rpc_server, build_worker_confinement_policy,
+    classify_frida_action, default_sanitized_frida_env, frida_attach_handle, frida_kill_handle,
+    frida_spawn_target_id, module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::Barrier,
+};
 
 fn full_exec_grants(allow_network: bool) -> Vec<CapabilitySpec> {
     let spawn_sample_id = frida_spawn_target_id(None, "sample_target");
@@ -278,7 +281,7 @@ async fn remote_device_denied_without_network_capability_and_allowed_with_networ
         .execute(
             make_invocation(
                 session_id,
-                json!({ "action": "processes", "device": "remote" }),
+                json!({ "action": "processes", "device": "127.0.0.1:27042" }),
                 readonly_grants(false),
             ),
             make_ctx(CancelSignal::never()),
@@ -287,21 +290,28 @@ async fn remote_device_denied_without_network_capability_and_allowed_with_networ
         .unwrap_err();
     assert!(matches!(denied, SdkError::CapabilityDenied(_)));
 
-    // Positive evidence with ProcessSpawn allow_network = true.
-    let allowed = tool
-        .execute(
-            make_invocation(
-                session_id,
-                json!({ "action": "processes", "device": "remote" }),
-                readonly_grants(true),
-            ),
-            make_ctx(CancelSignal::never()),
-        )
-        .await
-        .unwrap();
-    assert!(first_text(&allowed).contains("target_app"));
+    // Generic ProcessSpawn allow_network = true MUST NOT bypass origin-specific NetworkConnect
+    // for either explicit remote endpoints or unpinned remote aliases.
+    for target_dev in ["remote", "127.0.0.1:27042"] {
+        let bypass_denied = tool
+            .execute(
+                make_invocation(
+                    session_id,
+                    json!({ "action": "processes", "device": target_dev }),
+                    readonly_grants(true),
+                ),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(bypass_denied, SdkError::CapabilityDenied(_)),
+            "ProcessSpawn allow_network must not authorize `{target_dev}`, got {bypass_denied:?}"
+        );
+    }
 
-    // Also allowed when an explicit NetworkConnect grant accompanies readonly_grants(false).
+    // Positive evidence: allowed when an explicit origin-matching Tcp/DenyAll NetworkConnect
+    // grant accompanies readonly_grants(false).
     let mut grants = readonly_grants(false);
     grants.push(CapabilitySpec::NetworkConnect {
         origin: "tcp://127.0.0.1:27042".to_owned(),
@@ -1068,10 +1078,14 @@ async fn resource_caps_and_rpc_deadlines_enforce_bounds_timeout_and_cancellation
         .unwrap_err();
     assert!(matches!(timed_out, SdkError::TimedOut(_)));
 
-    // Cooperative CancelSignal cancels an in-flight delayed call cleanly.
+    // Cooperative CancelSignal cancels an in-flight call deterministically via a barrier.
+    mock.clear_op_delay("threads");
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    mock.set_op_barrier("threads", Arc::clone(&entered), Some(Arc::clone(&release)));
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     let cancel_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        entered.wait().await;
         let _ = cancel_tx.send(true);
     });
     let cancelled = tool
@@ -1086,6 +1100,7 @@ async fn resource_caps_and_rpc_deadlines_enforce_bounds_timeout_and_cancellation
         .await
         .unwrap_err();
     cancel_task.await.unwrap();
+    mock.clear_op_barrier("threads");
     assert!(matches!(cancelled, SdkError::Cancelled(_)));
 }
 
@@ -1111,7 +1126,7 @@ async fn confined_stdio_transport_speaks_ndjson_handles_events_and_enforces_fram
                         "ok": true,
                         "result": {
                             "protocol": 1,
-                            "fridaVersion": "17.17.0-stdio",
+                            "fridaVersion": "17.17.0",
                             "python": "3.12.1",
                             "executable": "/opt/venv/bin/python"
                         }
@@ -1201,7 +1216,7 @@ async fn confined_stdio_transport_speaks_ndjson_handles_events_and_enforces_fram
 
     let live = supervisor.live_state();
     assert!(live.running);
-    assert_eq!(live.frida_version.as_deref(), Some("17.17.0-stdio"));
+    assert_eq!(live.frida_version.as_deref(), Some("17.17.0"));
     assert_eq!(live.events_seen, 1);
 
     // Oversized NDJSON response frame triggers fail-closed error and retires the transport.
@@ -1279,8 +1294,18 @@ async fn rpc_tool_server_serves_frida_over_duplex_protobuf_rpc() {
     .await
     .unwrap();
 
+    // Custom injected transport MUST advertise PrivilegedService, never ConfinedNative.
+    assert!(
+        client
+            .verify_identity(MODULE_ID, MODULE_VERSION, TrustClass::ConfinedNative)
+            .is_err()
+    );
     client
-        .verify_identity(MODULE_ID, MODULE_VERSION, TrustClass::ConfinedNative)
+        .verify_identity(
+            UNCONFINED_MODULE_ID,
+            MODULE_VERSION,
+            TrustClass::PrivilegedService,
+        )
         .unwrap();
     let tools = client.list_tools().await.unwrap();
     assert_eq!(tools.len(), 1);
@@ -1468,19 +1493,25 @@ async fn remote_network_connect_grant_requires_tcp_deny_all_and_matching_origin(
         );
     }
 
-    // Generic `"socket"` succeeds when ProcessSpawn allow_network = true is granted.
-    let ok_socket = tool
-        .execute(
-            make_invocation(
-                session_id,
-                json!({ "action": "processes", "device": "socket" }),
-                readonly_grants(true),
-            ),
-            make_ctx(CancelSignal::never()),
-        )
-        .await
-        .unwrap();
-    assert!(first_text(&ok_socket).contains("target_app"));
+    // Generic ProcessSpawn allow_network = true MUST NOT authorize unpinned aliases OR arbitrary
+    // remote hosts without an origin-specific NetworkConnect grant.
+    for denied_with_spawn_net in ["socket", "remote", "barebone", "169.254.169.254:27042"] {
+        let err = tool
+            .execute(
+                make_invocation(
+                    session_id,
+                    json!({ "action": "processes", "device": denied_with_spawn_net }),
+                    readonly_grants(true),
+                ),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "ProcessSpawn allow_network must not authorize `{denied_with_spawn_net}`, got {err:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1812,7 +1843,7 @@ async fn worker_retirement_and_malformed_handshake_clear_ownership_and_reap_clea
                         "ok": true,
                         "result": {
                             "protocol": 1,
-                            "fridaVersion": "17.17.0-retire",
+                            "fridaVersion": "17.17.0",
                             "python": "3.12.1",
                             "executable": "/opt/venv/bin/python"
                         }

@@ -69,8 +69,8 @@ pub use crate::{
     types::{
         DEFAULT_MAX_ACTIVE_SESSIONS, DEFAULT_MAX_BUFFERED_EVENT_BYTES,
         DEFAULT_MAX_BUFFERED_MESSAGES, DEFAULT_MAX_HOOKS_PER_SESSION,
-        DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_SCAN_BYTES,
-        DEFAULT_MAX_SCRIPT_SOURCE_BYTES, DEFAULT_MAX_SCRIPTS_PER_SESSION,
+        DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_RPC_RESULT_BYTES,
+        DEFAULT_MAX_SCAN_BYTES, DEFAULT_MAX_SCRIPT_SOURCE_BYTES, DEFAULT_MAX_SCRIPTS_PER_SESSION,
         DEFAULT_MAX_WORKER_FRAME_BYTES, DEFAULT_MAX_WRITE_BYTES, DEFAULT_MESSAGES_LIMIT,
         DEFAULT_SHUTDOWN_TIMEOUT_SECS, DEFAULT_START_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS,
         FRIDA_ATTACH_HANDLE_PREFIX, FRIDA_CRITICAL_ACTIONS, FRIDA_EXEC_HANDLE,
@@ -80,16 +80,18 @@ pub use crate::{
         FridaMessagesDrain, FridaModuleInfo, FridaProcessIdentity, FridaProcessInfo,
         FridaRangeInfo, FridaResolvedSymbol, FridaRuntimeSnapshot, FridaScanMatch, FridaScriptInfo,
         FridaSessionInfo, FridaThreadInfo, FridaToolInput, FridaWorkerLiveState,
-        HARD_MAX_READ_BYTES, HARD_MAX_SCAN_BYTES, HARD_MAX_WRITE_BYTES, MAX_CALL_ARG_DEPTH,
-        MAX_CALL_ARGS, MAX_CALL_ARGS_BYTES, MAX_ERROR_MESSAGE_BYTES, MAX_HOOK_NARGS,
-        MAX_HOOK_STRING_BYTES, MAX_IDENTIFIER_BYTES, MAX_LIST_LIMIT, MAX_MESSAGE_DATA_BYTES,
-        MAX_OUTPUT_CHUNK_BYTES, MAX_SCAN_PATTERN_BYTES, MAX_SINGLE_MESSAGE_BYTES,
-        MAX_SPAWN_ARG_BYTES, MAX_SPAWN_ARGS, MAX_SPAWN_ENV_VALUE_BYTES, MAX_SPAWN_ENV_VARS,
-        MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, WORKSPACE_ROOT_HANDLE, WorkerReadyInfo,
+        HARD_MAX_READ_BYTES, HARD_MAX_RPC_RESULT_BYTES, HARD_MAX_SCAN_BYTES, HARD_MAX_WRITE_BYTES,
+        MAX_CALL_ARG_DEPTH, MAX_CALL_ARGS, MAX_CALL_ARGS_BYTES, MAX_ERROR_MESSAGE_BYTES,
+        MAX_HOOK_NARGS, MAX_HOOK_STRING_BYTES, MAX_IDENTIFIER_BYTES, MAX_LIST_LIMIT,
+        MAX_MESSAGE_DATA_BYTES, MAX_OUTPUT_CHUNK_BYTES, MAX_SCAN_PATTERN_BYTES,
+        MAX_SINGLE_MESSAGE_BYTES, MAX_SPAWN_ARG_BYTES, MAX_SPAWN_ARGS, MAX_SPAWN_ENV_VALUE_BYTES,
+        MAX_SPAWN_ENV_VARS, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, WORKSPACE_ROOT_HANDLE,
+        WorkerReadyInfo,
     },
     worker_script::{
-        FRIDA_AGENT_SOURCE, FRIDA_PINNED_DEPENDENCY, FRIDA_PROTOCOL_VERSION, FRIDA_WORKER_SCRIPT,
-        MIN_SUPPORTED_FRIDA_MAJOR,
+        FRIDA_AGENT_SOURCE, FRIDA_PINNED_DEPENDENCY, FRIDA_PINNED_VERSION, FRIDA_PROTOCOL_VERSION,
+        FRIDA_WORKER_SCRIPT, MIN_SUPPORTED_FRIDA_MAJOR, is_supported_frida_version,
+        pinned_frida_version, worker_requirements_txt,
     },
 };
 
@@ -128,9 +130,11 @@ pub fn handshake_info(limits: &WireLimits) -> HandshakeInfo {
     )
 }
 
-/// Build the RPC [`HandshakeInfo`] accurately reflecting `config.execution_mode`:
-/// - `FridaExecutionMode::OsConfined` -> `MODULE_ID` + `TrustClass::ConfinedNative`
-/// - `FridaExecutionMode::CleanEnvProcess` -> `UNCONFINED_MODULE_ID` + `TrustClass::PrivilegedService`
+/// Build the RPC [`HandshakeInfo`] accurately reflecting `config.execution_mode` and transport:
+/// - Built-in `FridaExecutionMode::OsConfined` (`config.transport.is_none()`) ->
+///   `MODULE_ID` + `TrustClass::ConfinedNative`
+/// - `FridaExecutionMode::CleanEnvProcess` OR any custom injected transport
+///   (`config.transport.is_some()`) -> `UNCONFINED_MODULE_ID` + `TrustClass::PrivilegedService`
 pub fn handshake_info_for_config(config: &FridaToolConfig, limits: &WireLimits) -> HandshakeInfo {
     default_handshake_info(
         config.effective_module_id(),

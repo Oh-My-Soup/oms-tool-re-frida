@@ -17,7 +17,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use oms_contracts::{AuthorizationBinding, CapabilitySpec, SessionId};
+use oms_contracts::{AuthorizationBinding, CapabilitySpec, SessionId, TrustClass};
 use oms_sdk::CancelSignal;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -169,13 +169,17 @@ impl FridaWorkerSupervisor {
     }
 
     /// Construct a supervisor backed by an explicit [`FridaWorkerTransport`].
+    ///
+    /// Records the custom transport on `config` so [`Self::effective_trust_class`] always
+    /// enforces [`TrustClass::PrivilegedService`] rather than [`TrustClass::ConfinedNative`].
     pub fn with_transport(
-        config: FridaToolConfig,
+        mut config: FridaToolConfig,
         transport: Arc<dyn FridaWorkerTransport>,
     ) -> Self {
         let local_transport = Arc::new(ConfinedStdioWorkerTransport::new(
             StdioWorkerConfig::for_local(&config),
         ));
+        config.transport = Some(Arc::clone(&transport));
         Self {
             config,
             custom_transport: Some(transport),
@@ -184,6 +188,22 @@ impl FridaWorkerSupervisor {
             ownership: Arc::new(Mutex::new(SessionOwnershipTable::default())),
             lifecycle: RwLock::new(()),
         }
+    }
+
+    /// Return the enforceable [`TrustClass`] for this supervisor.
+    pub const fn effective_trust_class(&self) -> TrustClass {
+        if self.custom_transport.is_some() {
+            return TrustClass::PrivilegedService;
+        }
+        self.config.effective_trust_class()
+    }
+
+    /// Return the module identifier matching [`Self::effective_trust_class`].
+    pub const fn effective_module_id(&self) -> &'static str {
+        if self.custom_transport.is_some() {
+            return crate::UNCONFINED_MODULE_ID;
+        }
+        self.config.effective_module_id()
     }
 
     /// Snapshot of live worker counters for the primary/local transport.
@@ -345,7 +365,7 @@ impl FridaWorkerSupervisor {
             .peek_script_authority(script_id)
     }
 
-    pub(super) const fn has_custom_transport(&self) -> bool {
+    pub(crate) const fn has_custom_transport(&self) -> bool {
         self.custom_transport.is_some()
     }
 

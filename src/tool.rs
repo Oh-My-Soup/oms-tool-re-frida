@@ -13,7 +13,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, FsConstraints, MountMode, ResourceHandleId, SchedulingClass,
-    SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
+    SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize as _;
@@ -24,12 +24,13 @@ use self::{
     schema::{frida_input_schema_json, validate_input},
 };
 use crate::{
+    UNCONFINED_MODULE_ID,
     error::FridaError,
     policy::{
         FridaActionClassification, FridaToolConfig, FridaWorkspacePolicy, WorkspaceAccessRequest,
-        authorize_frida_capabilities, classify_frida_action_with_target,
-        effective_script_read_limit, frida_attach_handle, is_local_device, normalize_device_key,
-        parse_resource_handle, verify_invocation_binding,
+        authorize_frida_capabilities, canonical_remote_tcp_origin,
+        classify_frida_action_with_target, effective_script_read_limit, frida_attach_handle,
+        is_local_device, normalize_device_key, parse_resource_handle, verify_invocation_binding,
     },
     supervisor::{FridaWorkerSupervisor, WorkerScope},
     types::{
@@ -86,6 +87,24 @@ impl FridaTool {
     /// Borrow the underlying [`FridaWorkerSupervisor`].
     pub fn supervisor(&self) -> &Arc<FridaWorkerSupervisor> {
         &self.supervisor
+    }
+
+    /// Return the enforceable [`TrustClass`] for this tool instance, forcing
+    /// [`TrustClass::PrivilegedService`] if either the config or attached supervisor uses a
+    /// custom transport or unconfined execution mode.
+    pub fn effective_trust_class(&self) -> TrustClass {
+        if self.supervisor.has_custom_transport() {
+            return TrustClass::PrivilegedService;
+        }
+        self.config.effective_trust_class()
+    }
+
+    /// Return the module identifier matching [`Self::effective_trust_class`].
+    pub fn effective_module_id(&self) -> &'static str {
+        if self.supervisor.has_custom_transport() {
+            return UNCONFINED_MODULE_ID;
+        }
+        self.config.effective_module_id()
     }
 
     /// Gracefully shut down the underlying Frida workers and clear all sessions.
@@ -252,6 +271,19 @@ impl FridaTool {
             effective_device.as_deref(),
             target_handle,
         );
+        if classification.requires_network
+            && classification
+                .remote_device
+                .as_deref()
+                .and_then(canonical_remote_tcp_origin)
+                .is_none()
+        {
+            let target_label = classification.remote_device.as_deref().unwrap_or("remote");
+            return Err(FridaError::CapabilityDenied(format!(
+                "frida action `{}` targeting unpinned remote alias `{target_label}` requires an explicit host:port endpoint for origin-specific NetworkConnect authorization",
+                classification.action.as_str()
+            )));
+        }
         let (fs_reqs, _) = self.required_workspace_access(&input, None)?;
 
         let mut capabilities = Vec::new();

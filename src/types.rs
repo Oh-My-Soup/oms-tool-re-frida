@@ -60,6 +60,12 @@ pub const HARD_MAX_WRITE_BYTES: usize = 256 * 1024;
 /// Default maximum JavaScript source size for `load` / `eval` (512 KiB).
 pub const DEFAULT_MAX_SCRIPT_SOURCE_BYTES: usize = 512 * 1024;
 
+/// Default maximum serialized byte budget for `call` / `eval` RPC results (`CS-37`, 64 KiB).
+pub const DEFAULT_MAX_RPC_RESULT_BYTES: usize = 64 * 1024;
+
+/// Absolute hard ceiling for `call` / `eval` RPC results enforced pre-allocation (`CS-37`, 64 KiB).
+pub const HARD_MAX_RPC_RESULT_BYTES: usize = 64 * 1024;
+
 /// Default maximum NDJSON line frame size accepted from the Frida worker (4 MiB).
 pub const DEFAULT_MAX_WORKER_FRAME_BYTES: usize = 4 * 1024 * 1024;
 

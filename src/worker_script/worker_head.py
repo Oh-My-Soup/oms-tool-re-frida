@@ -7,6 +7,8 @@ Hosts Frida sessions over newline-delimited JSON on stdio:
   worker -> host   {"id": "<str>", "ok": true, "result": <json>}
                    {"id": "<str>", "ok": false, "error": "..."}
   worker -> host   {"event": "message", "record": {...}}
+  worker -> host   {"event": "spawn_created", "requestId": "<str>", "device": "<str>", "pid": 123, ...}
+  worker -> host   {"event": "spawn_cleaned", "requestId": "<str>", "pid": 123}
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import atexit
 import base64
 import json
 import os
+import queue
 import select
 import signal
 import sys
@@ -26,6 +29,8 @@ from typing import Any
 import frida
 
 PROTOCOL_VERSION = 1
+PINNED_FRIDA_DEPENDENCY = "frida==17.17.0"
+PINNED_FRIDA_VERSION = "17.17.0"
 HARD_MAX_BUFFERED_MESSAGES = 4096
 HARD_MAX_BUFFERED_EVENT_BYTES = 2 * 1024 * 1024
 HARD_MAX_SINGLE_MESSAGE_BYTES = 64 * 1024
@@ -36,6 +41,9 @@ HARD_MAX_READ_BYTES = 1024 * 1024
 HARD_MAX_SCAN_BYTES = 16 * 1024 * 1024
 HARD_MAX_WRITE_BYTES = 256 * 1024
 HARD_MAX_SCRIPT_SOURCE_BYTES = 512 * 1024
+HARD_MAX_RPC_RESULT_BYTES = 64 * 1024
+HARD_MAX_RESULT_DEPTH = 32
+HARD_MAX_RESULT_NODES = 4096
 HARD_MAX_LIST_LIMIT = 4096
 HARD_MAX_CALL_ARGS = 32
 HARD_MAX_CALL_ARGS_BYTES = 64 * 1024

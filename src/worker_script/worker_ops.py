@@ -3,6 +3,7 @@ class Worker(WorkerBase):
         return {
             "protocol": PROTOCOL_VERSION,
             "fridaVersion": frida.__version__,
+            "pinnedDependency": PINNED_FRIDA_DEPENDENCY,
             "python": sys.version.split()[0],
             "executable": sys.executable,
         }
@@ -88,7 +89,9 @@ class Worker(WorkerBase):
             if not matches:
                 raise WorkerError(f"process not found: {req_name}")
             if len(matches) > 1:
-                raise WorkerError(f"ambiguous attach target name '{req_name}' matched {len(matches)} processes")
+                raise WorkerError(
+                    f"ambiguous attach target name '{req_name}' matched {len(matches)} processes"
+                )
             pre_identity = matches[0]
             target_pid = pre_identity.pid
 
@@ -149,54 +152,185 @@ class Worker(WorkerBase):
 
     def op_spawn(self, req: dict[str, Any]) -> Any:
         device_key = req.get("device") or "local"
-        device = self._device(device_key)
         program = req.get("program")
         if not program:
             raise WorkerError("spawn requires program")
-        argv = req.get("args") or []
-        spawn_target: Any = [program, *argv] if argv else program
-        kwargs: dict[str, Any] = {}
-        if req.get("cwd"):
-            kwargs["cwd"] = req["cwd"]
-        if req.get("env"):
-            kwargs["env"] = req["env"]
-        self._hook_output(device, device_key)
-        try:
-            pid = int(device.spawn(spawn_target, stdio="pipe", **kwargs))
-        except Exception as exc:
-            raise WorkerError(f"spawn failed for {program!r}: {exc}") from exc
+        req_id = str(req.get("id") or self._next_id("spawn"))
+        with self._state_lock:
+            pending = self._pending_spawns.get(req_id)
+        if pending is None:
+            pending = self._register_pending_spawn(req_id, str(device_key), str(program))
 
-        pidfd = _try_open_pidfd(device_key, pid)
-        identity = self._capture_process_identity(device, device_key, pid, fallback_name=str(program))
-        session: Any = None
-        record: SessionRecord | None = None
         try:
-            session = device.attach(pid)
-            record = self._register_session(
-                session, device_key, pid, str(program), identity, pidfd, spawned=True
+            if pending.cancelled.is_set() or self._shutting_down.is_set():
+                raise WorkerError("spawn cancelled before creating process")
+
+            device = self._device(device_key)
+            with pending.lock:
+                pending.device = device
+            argv = req.get("args") or []
+            spawn_target: Any = [program, *argv] if argv else program
+            kwargs: dict[str, Any] = {}
+            if req.get("cwd"):
+                kwargs["cwd"] = req["cwd"]
+            if req.get("env"):
+                kwargs["env"] = req["env"]
+            self._hook_output(device, device_key)
+            try:
+                pid = int(device.spawn(spawn_target, stdio="pipe", **kwargs))
+            except Exception as exc:
+                raise WorkerError(f"spawn failed for {program!r}: {exc}") from exc
+
+            pidfd = _try_open_pidfd(device_key, pid)
+            identity = self._capture_process_identity(
+                device, device_key, pid, fallback_name=str(program)
             )
-            pidfd = None
+            with pending.lock:
+                pending.pid = pid
+                pending.identity = identity
+                pending.pidfd = pidfd
+
+            spawn_event: dict[str, Any] = {
+                "event": "spawn_created",
+                "requestId": pending.request_id,
+                "device": str(device_key),
+                "pid": pid,
+            }
+            if identity is not None:
+                spawn_event["processIdentity"] = identity.to_dict()
+            self._emit(spawn_event)
+
+            if pending.cancelled.is_set() or self._shutting_down.is_set():
+                self._cleanup_pending_spawn(pending)
+                raise WorkerError(
+                    f"spawn cancelled after creating pid {pid}; suspended target cleaned up"
+                )
+
+            session = device.attach(pid)
+            with pending.lock:
+                pending.session = session
+
+            if pending.cancelled.is_set() or self._shutting_down.is_set() or pending.cleanup_started:
+                self._cleanup_pending_spawn(pending)
+                raise WorkerError(
+                    f"spawn cancelled after attaching pid {pid}; suspended target cleaned up"
+                )
+
+            record = self._register_session(
+                session, device_key, pid, str(program), identity, None, spawned=True
+            )
             record.pending_resume = True
-            self._install_agent(record)
-            return self._session_info(record)
-        except Exception as exc:
-            if record is not None:
-                self._cleanup_session_record(record, "spawn failed")
+            with pending.lock:
+                if (
+                    pending.cancelled.is_set()
+                    or self._shutting_down.is_set()
+                    or pending.cleanup_started
+                ):
+                    should_abort_reg = True
+                else:
+                    record.pidfd = pending.pidfd
+                    pending.pidfd = None
+                    pending.record = record
+                    should_abort_reg = False
+            if should_abort_reg:
+                record.pending_resume = False
+                self._cleanup_session_record(record, "spawn cancelled")
                 with self._state_lock:
                     self._sessions.pop(record.id, None)
-            else:
-                if session is not None:
-                    try:
-                        session.detach()
-                    except Exception:
-                        pass
-                try:
-                    self._kill_pid_verified(device, device_key, pid, identity, pidfd)
-                except Exception:
-                    _close_pidfd(pidfd)
+                self._cleanup_pending_spawn(pending)
+                raise WorkerError(
+                    f"spawn cancelled before session registration for pid {pid}; suspended target cleaned up"
+                )
+
+            self._install_agent(record)
+
+            with pending.lock:
+                if (
+                    pending.cancelled.is_set()
+                    or self._shutting_down.is_set()
+                    or pending.cleanup_started
+                ):
+                    should_abort = True
+                else:
+                    pending.promoted = True
+                    should_abort = False
+            if should_abort:
+                self._cleanup_pending_spawn(pending)
+                raise WorkerError(
+                    f"spawn cancelled during agent installation for pid {pid}; suspended target cleaned up"
+                )
+            return self._session_info(record)
+        except Exception as exc:
+            self._cleanup_pending_spawn(pending)
             if isinstance(exc, WorkerError):
                 raise
             raise WorkerError(f"spawn setup failed for {program!r}: {exc}") from exc
+        finally:
+            pending.done.set()
+
+    def op_cancel(self, req: dict[str, Any]) -> dict[str, Any]:
+        target_id = str(req.get("targetId") or "").strip()
+        wait_ms = max(50, min(int(req.get("waitMs") or 2000), 15000))
+        if not target_id:
+            return {"cancelled": False, "cleanedPids": [], "stillInFlight": False}
+        with self._state_lock:
+            self._cancelled_requests.add(target_id)
+            pending = self._pending_spawns.get(target_id)
+        if pending is None:
+            return {
+                "cancelled": True,
+                "targetId": target_id,
+                "cleanedPids": [],
+                "stillInFlight": False,
+            }
+
+        deadline = time.monotonic() + (wait_ms / 1000.0)
+        pending.cancelled.set()
+        cleaned_pid = self._cleanup_pending_spawn(
+            pending, wait_secs=max(0.0, deadline - time.monotonic())
+        )
+        if (
+            cleaned_pid is None
+            and not pending.done.is_set()
+            and not pending.cleanup_started
+            and not pending.promoted
+        ):
+            rem = max(0.0, deadline - time.monotonic())
+            if rem > 0.0:
+                pending.done.wait(timeout=rem)
+            cleaned_pid = self._cleanup_pending_spawn(
+                pending, wait_secs=max(0.0, deadline - time.monotonic())
+            )
+
+        with pending.lock:
+            final_cleaned = pending.cleaned_pid
+            pending_pid = pending.pid
+            still_in_flight = (
+                (not pending.done.is_set() and not pending.cleanup_started)
+                or (pending.cleanup_started and not pending.cleanup_done.is_set())
+            )
+        return {
+            "cancelled": True,
+            "targetId": target_id,
+            "cleanedPids": [final_cleaned] if final_cleaned is not None else [],
+            "pendingPid": pending_pid,
+            "stillInFlight": still_in_flight,
+        }
+
+    def op_cleanup_spawn(self, req: dict[str, Any]) -> dict[str, Any]:
+        device_key = req.get("device") or "local"
+        raw_pid = req.get("pid")
+        if raw_pid is None or int(raw_pid) <= 0:
+            raise WorkerError("cleanup_spawn requires positive pid")
+        pid = int(raw_pid)
+        expected = req.get("expectedIdentity")
+        device = self._device(device_key)
+        pinned = self._identity_from_dict(expected, pid)
+        pidfd = _try_open_pidfd(device_key, pid)
+        self._kill_pid_verified(
+            device, device_key, pid, pinned, pidfd, verify_before_pidfd_kill=True
+        )
+        return {"cleaned": pid}
 
     def op_resume(self, req: dict[str, Any]) -> Any:
         record = self._require_session(req.get("session"))
@@ -268,7 +402,8 @@ class Worker(WorkerBase):
             raise WorkerError(f"script source exceeds {self._max_script_source_bytes} byte cap")
         script_id = self._next_id("script")
         name = req.get("name") or script_id
-        script = record.session.create_script(source, name=name)
+        wrapped_source = _wrap_user_rpc_script(source, self._max_rpc_result_bytes)
+        script = record.session.create_script(wrapped_source, name=name)
         script.on("message", self._script_listener(record.id, script_id))
         script.load()
         with self._state_lock:
@@ -306,7 +441,9 @@ class Worker(WorkerBase):
             fn = getattr(script_record.script.exports_sync, method)
         except AttributeError as exc:
             raise WorkerError(f"script {script_id} exports no rpc method '{method}'") from exc
-        return fn(*args)
+        result = fn(*args)
+        _check_result_bounds(result, self._max_rpc_result_bytes, "rpc")
+        return result
 
     def _agent_call(self, req: dict[str, Any], method: str, *args: Any) -> Any:
         record = self._require_session(req.get("session"))
@@ -421,7 +558,9 @@ class Worker(WorkerBase):
             raise WorkerError("eval requires source")
         if len(source.encode("utf-8")) > self._max_script_source_bytes:
             raise WorkerError(f"eval source exceeds {self._max_script_source_bytes} byte cap")
-        return self._agent_call(req, "evaluate", source)
+        result = self._agent_call(req, "evaluate", source, self._max_rpc_result_bytes)
+        _check_result_bounds(result, self._max_rpc_result_bytes, "eval")
+        return result
 
     def op_messages(self, req: dict[str, Any]) -> Any:
         limit = max(1, min(int(req.get("limit") or 200), self._max_buffered_messages))
@@ -456,12 +595,18 @@ class Worker(WorkerBase):
             "cursor": trimmed[-1]["seq"] if trimmed else since,
         }
 
-    def op_shutdown(self, _req: dict[str, Any]) -> Any:
+    def op_shutdown(self, req: dict[str, Any]) -> Any:
+        wait_ms = max(0, min(int(req.get("waitMs") or 2000), 15000))
+        self._shutting_down.set()
+        cleaned_pids = self._cleanup_all_pending_spawns(wait_secs=wait_ms / 1000.0)
         self._cleanup_all_sessions()
-        return {"shutdown": True}
+        self._shutdown_wait_completed = True
+        return {"shutdown": True, "cleanedPids": cleaned_pids}
 
     def dispatch(self, request: dict[str, Any]) -> Any:
         op = request.get("op")
+        if op not in ("ping", "cancel", "shutdown"):
+            self._verify_pinned_frida_version()
         handler = getattr(self, f"op_{op}", None) if isinstance(op, str) else None
         if handler is None:
             raise WorkerError(f"unknown op: {op}")
@@ -482,11 +627,47 @@ class Worker(WorkerBase):
             return (b"", True)
         return (raw, False)
 
+    def _dispatch_worker_loop(self, work_queue: "queue.Queue[tuple[Any, dict[str, Any]] | None]") -> None:
+        while True:
+            item = work_queue.get()
+            if item is None:
+                return
+            request_id, request = item
+            req_id_str = str(request_id) if request_id is not None else ""
+            with self._state_lock:
+                is_cancelled = req_id_str in self._cancelled_requests or self._shutting_down.is_set()
+                pending = self._pending_spawns.get(req_id_str) if req_id_str else None
+            if is_cancelled:
+                if pending is not None:
+                    pending.cancelled.set()
+                    pending.done.set()
+                self._emit_error(request_id, "request cancelled before dispatch")
+                continue
+            try:
+                result = self.dispatch(request)
+                self._emit({"id": request_id, "ok": True, "result": result})
+            except WorkerError as exc:
+                self._emit_error(request_id, str(exc))
+            except Exception as exc:
+                self._emit_error(request_id, str(exc))
+
+    def _finalize_cleanup(self) -> None:
+        self._shutting_down.set()
+        if getattr(self, "_shutdown_wait_completed", False):
+            wait_secs = 0.0
+        else:
+            self._shutdown_wait_completed = True
+            wait_secs = 2.0
+        self._cleanup_all_pending_spawns(wait_secs=wait_secs)
+        self._cleanup_all_sessions()
+
     def serve(self) -> None:
-        atexit.register(self._cleanup_all_sessions)
+        atexit.register(self._finalize_cleanup)
 
         def _handle_signal(_signum: int, _frame: Any) -> None:
-            self._cleanup_all_sessions()
+            # Never acquire non-reentrant locks inside a signal handler; raising SystemExit
+            # unwinds `serve()`'s `finally:` block safely outside signal context.
+            self._shutting_down.set()
             raise SystemExit(0)
 
         for sig_name in ("SIGTERM", "SIGINT"):
@@ -496,6 +677,15 @@ class Worker(WorkerBase):
                     signal.signal(sig, _handle_signal)
                 except (OSError, ValueError):
                     pass
+
+        work_queue: queue.Queue[tuple[Any, dict[str, Any]] | None] = queue.Queue()
+        worker_thread = threading.Thread(
+            target=self._dispatch_worker_loop,
+            args=(work_queue,),
+            name="oms-frida-dispatch",
+            daemon=True,
+        )
+        worker_thread.start()
 
         try:
             while True:
@@ -519,17 +709,31 @@ class Worker(WorkerBase):
                     self._emit_error(None, "request frame must be a JSON object")
                     continue
                 request_id = request.get("id")
-                try:
-                    result = self.dispatch(request)
-                    self._emit({"id": request_id, "ok": True, "result": result})
-                except WorkerError as exc:
-                    self._emit_error(request_id, str(exc))
-                except Exception as exc:
-                    self._emit_error(request_id, str(exc))
-                if request.get("op") == "shutdown":
+                op = request.get("op")
+                if op == "cancel":
+                    try:
+                        res = self.op_cancel(request)
+                        self._emit({"id": request_id, "ok": True, "result": res})
+                    except Exception as exc:
+                        self._emit_error(request_id, str(exc))
+                    continue
+                if op == "shutdown":
+                    try:
+                        res = self.op_shutdown(request)
+                        self._emit({"id": request_id, "ok": True, "result": res})
+                    except Exception as exc:
+                        self._emit_error(request_id, str(exc))
                     break
+                if op == "spawn" and request_id is not None:
+                    self._register_pending_spawn(
+                        str(request_id),
+                        str(request.get("device") or "local"),
+                        str(request.get("program") or ""),
+                    )
+                work_queue.put((request_id, request))
         finally:
-            self._cleanup_all_sessions()
+            work_queue.put(None)
+            self._finalize_cleanup()
 
 
 if __name__ == "__main__":

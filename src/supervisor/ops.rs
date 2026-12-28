@@ -678,8 +678,9 @@ impl FridaWorkerSupervisor {
         .await
     }
 
-    /// Enforce Blocker 1 at the host boundary: every resident-agent inspection/mutation call
-    /// requires that the fixed `oms-agent` was already installed during critical `attach`/`spawn`.
+    /// Enforce eager agent installation at the host boundary: every resident-agent inspection or
+    /// mutation call requires that the fixed `oms-agent` was already installed during critical
+    /// `attach`/`spawn`.
     fn verified_agent_session_transport(
         &self,
         caller: SessionId,

@@ -8,8 +8,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::{
     error::FridaError,
-    types::{FridaMessageRecord, WorkerReadyInfo},
-    worker_script::{FRIDA_PROTOCOL_VERSION, MIN_SUPPORTED_FRIDA_MAJOR},
+    types::{FridaMessageRecord, FridaProcessIdentity, WorkerReadyInfo},
+    worker_script::{FRIDA_PINNED_DEPENDENCY, FRIDA_PROTOCOL_VERSION, pinned_frida_version},
 };
 
 /// Outbound JSON-RPC request frame sent to the Frida stdio worker.
@@ -112,7 +112,8 @@ impl std::io::Write for BoundedByteWriter {
     }
 }
 
-/// Validate worker startup handshake protocol version and Frida runtime compatibility.
+/// Validate worker startup handshake protocol version and exact pinned Frida runtime
+/// compatibility declared by [`FRIDA_PINNED_DEPENDENCY`].
 pub fn validate_worker_ready_info(ready: &WorkerReadyInfo) -> Result<(), FridaError> {
     if ready.protocol != FRIDA_PROTOCOL_VERSION {
         return Err(FridaError::WorkerProtocol(format!(
@@ -129,15 +130,10 @@ pub fn validate_worker_ready_info(ready: &WorkerReadyInfo) -> Result<(), FridaEr
             "worker handshake reported empty or malformed fridaVersion".to_owned(),
         ));
     }
-    let major_part = frida_ver.split('.').next().unwrap_or("");
-    let major: u32 = major_part.parse().map_err(|_| {
-        FridaError::WorkerProtocol(format!(
-            "worker handshake reported unparseable fridaVersion `{frida_ver}`"
-        ))
-    })?;
-    if major < MIN_SUPPORTED_FRIDA_MAJOR {
+    let expected_version = pinned_frida_version()?;
+    if frida_ver != expected_version {
         return Err(FridaError::WorkerProtocol(format!(
-            "unsupported Frida runtime version `{frida_ver}` (minimum major version {MIN_SUPPORTED_FRIDA_MAJOR})"
+            "unsupported Frida runtime version `{frida_ver}` (expected exact pinned dependency `{FRIDA_PINNED_DEPENDENCY}`)"
         )));
     }
     if ready.python.trim().is_empty() || ready.executable.trim().is_empty() {
@@ -158,6 +154,15 @@ pub enum WorkerInboundFrame {
         result: Option<serde_json::Value>,
         error: Option<String>,
     },
+    /// Cancellation-safe spawn progress event emitted immediately after `device.spawn` returns.
+    SpawnCreated {
+        request_id: String,
+        device: String,
+        pid: u32,
+        process_identity: Option<FridaProcessIdentity>,
+    },
+    /// Cancellation-safe spawn cleanup confirmation emitted after killing a suspended spawn PID.
+    SpawnCleaned { request_id: String, pid: u32 },
     /// Asynchronous event pushed by the worker (`message`, `detached`, `output`).
     Event {
         event: String,
@@ -180,6 +185,50 @@ pub fn parse_worker_frame(line: &str) -> WorkerInboundFrame {
         return WorkerInboundFrame::Noise;
     };
     if let Some(event_name) = obj.get("event").and_then(serde_json::Value::as_str) {
+        if event_name == "spawn_created" {
+            let request_id = obj
+                .get("requestId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let device = obj
+                .get("device")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("local")
+                .to_owned();
+            let pid = obj
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|val| u32::try_from(val).ok());
+            let process_identity = obj
+                .get("processIdentity")
+                .and_then(|raw| serde_json::from_value::<FridaProcessIdentity>(raw.clone()).ok());
+            if let (Some(req_id), Some(spawn_pid)) = (request_id, pid) {
+                return WorkerInboundFrame::SpawnCreated {
+                    request_id: req_id,
+                    device,
+                    pid: spawn_pid,
+                    process_identity,
+                };
+            }
+            return WorkerInboundFrame::Noise;
+        }
+        if event_name == "spawn_cleaned" {
+            let request_id = obj
+                .get("requestId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let pid = obj
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|val| u32::try_from(val).ok());
+            if let (Some(req_id), Some(cleaned_pid)) = (request_id, pid) {
+                return WorkerInboundFrame::SpawnCleaned {
+                    request_id: req_id,
+                    pid: cleaned_pid,
+                };
+            }
+            return WorkerInboundFrame::Noise;
+        }
         let record = obj
             .get("record")
             .and_then(|raw| serde_json::from_value::<FridaMessageRecord>(raw.clone()).ok());
@@ -382,7 +431,15 @@ mod tests {
     }
 
     #[test]
-    fn worker_ready_validation_rejects_incompatible_protocol_and_frida_major() {
+    fn worker_ready_validation_enforces_exact_pinned_frida_version_and_protocol() {
+        let exact = WorkerReadyInfo {
+            protocol: FRIDA_PROTOCOL_VERSION,
+            frida_version: "17.17.0".to_owned(),
+            python: "3.12.0".to_owned(),
+            executable: "/usr/bin/python3".to_owned(),
+        };
+        assert!(validate_worker_ready_info(&exact).is_ok());
+
         let bad_proto = WorkerReadyInfo {
             protocol: 99,
             frida_version: "17.17.0".to_owned(),
@@ -394,16 +451,29 @@ mod tests {
             Err(FridaError::WorkerProtocol(_))
         ));
 
-        let old_frida = WorkerReadyInfo {
-            protocol: FRIDA_PROTOCOL_VERSION,
-            frida_version: "16.5.9".to_owned(),
-            python: "3.12.0".to_owned(),
-            executable: "/usr/bin/python3".to_owned(),
-        };
-        assert!(matches!(
-            validate_worker_ready_info(&old_frida),
-            Err(FridaError::WorkerProtocol(_))
-        ));
+        for unpinned in [
+            "16.5.9",
+            "17.0.0",
+            "17.16.9",
+            "17.17.1",
+            "17.18.0",
+            "18.0.0",
+            "17.17.0-dev",
+        ] {
+            let candidate = WorkerReadyInfo {
+                protocol: FRIDA_PROTOCOL_VERSION,
+                frida_version: unpinned.to_owned(),
+                python: "3.12.0".to_owned(),
+                executable: "/usr/bin/python3".to_owned(),
+            };
+            assert!(
+                matches!(
+                    validate_worker_ready_info(&candidate),
+                    Err(FridaError::WorkerProtocol(_))
+                ),
+                "unpinned Frida version `{unpinned}` must fail handshake"
+            );
+        }
     }
 
     #[test]
