@@ -12,7 +12,7 @@ use crate::{
     error::FridaError,
     policy::{
         FridaActionClassification, FridaToolConfig, FridaWorkspacePolicy, frida_spawn_target_id,
-        is_local_device, validate_spawn_args, validate_spawn_env,
+        validate_spawn_args, validate_spawn_env,
     },
     supervisor::{
         AttachProcessParams, DrainMessagesParams, FridaWorkerSupervisor, InstallHookParams,
@@ -181,28 +181,24 @@ pub(super) async fn dispatch_action(
         }
         FridaAction::Spawn => {
             let raw_program = required_str(input.program.as_deref(), "spawn requires `program`")?;
-            let safe_program =
-                workspace.validate_spawn_program(input.device.as_deref(), raw_program)?;
-            let target_key = if is_local_device(input.device.as_deref()) {
-                workspace
-                    .relative_resource_path(raw_program)
-                    .map_or_else(|_| safe_program.clone(), |rel| rel.as_str().to_owned())
-            } else {
-                safe_program.clone()
-            };
-            let target_id = frida_spawn_target_id(input.device.as_deref(), &target_key);
-            if let Some(ref args) = input.args {
+            if let Some(args) = &input.args {
                 validate_spawn_args(args)?;
             }
+            if let Some(env_map) = &input.env {
+                validate_spawn_env(env_map)?;
+            }
+            let safe_program =
+                workspace.validate_spawn_program(input.device.as_deref(), raw_program)?;
+            let target_key = workspace
+                .relative_resource_path(raw_program)
+                .map_or_else(|_| safe_program.clone(), |rel| rel.as_str().to_owned());
+            let target_id = frida_spawn_target_id(input.device.as_deref(), &target_key);
             let safe_cwd = input
                 .cwd
                 .as_deref()
                 .map(|raw| workspace.validate_spawn_cwd(raw))
                 .transpose()?
                 .map(|path| path.to_string_lossy().into_owned());
-            if let Some(ref env_map) = input.env {
-                validate_spawn_env(env_map)?;
-            }
             let info = supervisor
                 .spawn_process(
                     caller,

@@ -44,7 +44,7 @@ pub(super) fn frida_input_schema_json() -> Value {
             },
             "program": {
                 "type": "string",
-                "description": "spawn only: workspace-contained executable path (local) or bundle identifier (usb/remote)."
+                "description": "spawn only: workspace-contained local executable path; non-local spawn is rejected by the tool before process creation."
             },
             "args": {
                 "type": "array",

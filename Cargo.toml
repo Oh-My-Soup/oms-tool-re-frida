@@ -37,6 +37,7 @@ tokio = { version = "1", features = [
 
 [dev-dependencies]
 tempfile = "3"
+boa_engine = "0.20"
 
 [lints.rust]
 unreachable_pub = "warn"

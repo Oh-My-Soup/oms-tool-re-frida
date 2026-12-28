@@ -1475,6 +1475,37 @@ async fn remote_network_connect_grant_requires_tcp_deny_all_and_matching_origin(
         .unwrap();
     assert!(first_text(&ok).contains("target_app"));
 
+    // Even fully authorized exact-origin callers cannot request non-local spawn: the tool cannot
+    // establish a cleanup identity before process creation.
+    let mut remote_spawn_grants = full_exec_grants(false);
+    remote_spawn_grants.push(CapabilitySpec::NetworkConnect {
+        origin: "tcp://127.0.0.1:27042".to_owned(),
+        protocol: NetworkProtocol::Tcp,
+        redirect_policy: RedirectPolicy::DenyAll,
+    });
+    let remote_spawn_err = tool
+        .execute(
+            make_invocation(
+                session_id,
+                json!({
+                    "action": "spawn",
+                    "device": "127.0.0.1:27042",
+                    "program": "com.example.target"
+                }),
+                remote_spawn_grants,
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(remote_spawn_err, SdkError::InvalidArgument(_))
+            && remote_spawn_err
+                .to_string()
+                .contains("spawn is disabled for non-local devices"),
+        "non-local spawn must fail before worker dispatch, got {remote_spawn_err:?}"
+    );
+
     for disallowed in ["169.254.169.254:27042", "socket", "remote", "barebone"] {
         let err = tool
             .execute(

@@ -111,11 +111,7 @@ impl FridaWorkspacePolicy {
         Ok(source)
     }
 
-    /// Validate a `spawn` `program` argument.
-    ///
-    /// For local devices (`None` or `"local"`), `program` MUST remain strictly inside the
-    /// authorized workspace boundary. For remote/USB devices, `program` must be a safe mobile
-    /// bundle identifier (no path traversal, separators, leading `-`, or control characters).
+    /// Validate a local `spawn` `program` argument inside the authorized workspace.
     pub fn validate_spawn_program(
         &self,
         device: Option<&str>,
@@ -139,31 +135,22 @@ impl FridaWorkspacePolicy {
             ));
         }
 
-        if is_local_device(device) {
-            if trimmed.starts_with('-') {
-                return Err(FridaError::InvalidArgument(
-                    "local spawn program must not begin with `-`".to_owned(),
-                ));
-            }
-            let contained = self.resolve_path(trimmed)?;
-            let canonical =
-                canonicalize(&contained.absolute).unwrap_or_else(|_| contained.absolute.clone());
-            return Ok(canonical.to_string_lossy().into_owned());
+        if !is_local_device(device) {
+            return Err(FridaError::InvalidArgument(
+                "spawn is disabled for non-local devices because cleanup identity cannot be \
+                 guaranteed before process creation"
+                    .to_owned(),
+            ));
         }
-
-        // Non-local (USB / remote) mobile bundle identifier validation.
-        if trimmed.starts_with('-')
-            || trimmed.starts_with('.')
-            || trimmed.contains("..")
-            || !trimmed
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        {
-            return Err(FridaError::InvalidArgument(format!(
-                "remote/usb spawn target `{trimmed}` must be a valid bundle identifier"
-            )));
+        if trimmed.starts_with('-') {
+            return Err(FridaError::InvalidArgument(
+                "local spawn program must not begin with `-`".to_owned(),
+            ));
         }
-        Ok(trimmed.to_owned())
+        let contained = self.resolve_path(trimmed)?;
+        let canonical =
+            canonicalize(&contained.absolute).unwrap_or_else(|_| contained.absolute.clone());
+        Ok(canonical.to_string_lossy().into_owned())
     }
 
     /// Validate a `spawn` working directory strictly inside the workspace boundary.

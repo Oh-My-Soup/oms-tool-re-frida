@@ -18,6 +18,7 @@ The tool is named `frida` and supports 27 actions:
 - Session ownership fencing binds each attached or spawned Frida session (and its scripts and hooks) to the calling OMS `SessionId`, preventing cross-session interference or enumeration.
 - Strict `WorkspaceBoundary` and `ConfinedRoot` confinement on workspace script files, local spawn targets, working directories, and interpreter overrides.
 - Clean-environment worker spawning via `oms-confinement` (`spawn_confined_with_stdio`) with bounded NDJSON framing, message ring buffers, memory read/scan caps, and per-call RPC deadlines.
+- Spawn is restricted to workspace-contained local executables through the tool API. The worker also fails closed before non-local `device.spawn()` unless the trusted Frida device binding guarantees cleanup identity before process creation.
 - Pre-output redaction scrubs high-confidence secret patterns and caller-registered literals from memory dumps (both hex and ASCII views) and structured responses before returning tool output.
 
 ## Permissions

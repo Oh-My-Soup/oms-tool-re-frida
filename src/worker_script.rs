@@ -1,15 +1,15 @@
 //! Embedded Python Frida worker source and protocol constants.
 //!
-//! The worker speaks newline-delimited JSON-RPC over stdio with byte- and count-bounded
-//! asynchronous `event` ring buffers, bounded dispatch queue and FIFO-pruned cancelled-request
-//! / pending-spawn bookkeeping (`CS-37`), eager fixed-agent installation during critical
-//! `attach`/`spawn` (zero lazy JS injection on read actions), pinned process identity
-//! verification (`startTime` / `/proc` start ticks / `pidfd`), two-phase acknowledged and
-//! `frida.Cancellable` spawn protocol (`spawn_prepared` -> `spawn_commit` -> `spawn_invoking` ->
-//! `spawn_created`/`spawn_aborted`/`spawn_cleaned`) with cryptographic `OMS_FRIDA_SPAWN_TOKEN`
-//! reconciliation for hung/unreturned spawns, stopping `Memory.scan`, bounded hook string reads,
-//! and pre-allocation frame, argument, and RPC/eval result byte caps. It enforces the exact
-//! pinned Frida version declared in [`FRIDA_PINNED_DEPENDENCY`].
+//! The worker speaks newline-delimited JSON-RPC over stdio with aggregate-byte- and count-bounded
+//! event and dispatch queues, active-request-aware cancellation retention, bounded pending-spawn
+//! bookkeeping (`CS-37`), eager fixed-agent installation during critical `attach`/`spawn` (zero
+//! lazy JS injection on read actions), and pinned process identity verification (`startTime` /
+//! `/proc` start ticks / `pidfd`). Its two-phase acknowledged `frida.Cancellable` spawn protocol
+//! (`spawn_prepared` -> `spawn_commit` -> `spawn_invoking` -> `spawn_created`/`spawn_aborted`/
+//! `spawn_cleaned`) retains token reconciliation while rejecting non-local spawn unless the
+//! trusted device binding guarantees cleanup identity before invocation. It also enforces stopping
+//! `Memory.scan`, bounded hook string reads, pre-allocation frame, argument, and RPC/eval result
+//! byte caps, and the exact pinned Frida version declared in [`FRIDA_PINNED_DEPENDENCY`].
 
 use crate::error::FridaError;
 

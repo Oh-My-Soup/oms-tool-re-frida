@@ -1,11 +1,7 @@
-//! Executable JavaScript and Frida allocation regression tests for the target-side
-//! pre-allocation bounders in `FRIDA_AGENT_SOURCE` (`measureAndValidateResult`) and
-//! `FRIDA_WORKER_SCRIPT` (`_wrap_user_rpc_script` -> `__omsBoundResult` / `__omsWrapExports`).
-//!
-//! Instead of source-text string checks or Python fakes, every test executes the ACTUAL
-//! embedded JavaScript agent and ACTUAL wrapped user RPC script emitted by the Python worker
-//! inside a real JavaScript engine (`node`, `bun`, `deno`, `qjs`, or macOS `jsc`) — and
-//! additionally executes them inside real Frida's `QuickJS` runtime whenever `frida` is available.
+//! Hermetic executable JavaScript and optional real-Frida allocation regressions for the actual
+//! target-side bounders in `FRIDA_AGENT_SOURCE` and wrapped scripts emitted by
+//! `FRIDA_WORKER_SCRIPT`. Mandatory tests execute the embedded sources under Boa; a real Frida
+//! `QuickJS` runtime is exercised additionally when the pinned Python package is installed.
 
 #![allow(
     clippy::expect_used,
@@ -20,150 +16,39 @@ use std::{
     process::Command,
 };
 
+use boa_engine::{Context, Source};
 use oms_tool_re_frida::{FRIDA_AGENT_SOURCE, FRIDA_WORKER_SCRIPT};
 use serde_json::Value;
 use tempfile::TempDir;
 
-#[derive(Debug, Clone)]
-struct JsRuntime {
-    program: PathBuf,
-    prefix_args: Vec<String>,
-    kind: &'static str,
-}
+#[derive(Debug, Clone, Copy)]
+struct JsRuntime;
 
 impl JsRuntime {
-    fn run_file(&self, script_path: &Path) -> Result<String, String> {
-        let mut cmd = Command::new(&self.program);
-        for arg in &self.prefix_args {
-            cmd.arg(arg);
+    fn run_file(script_path: &Path) -> Result<String, String> {
+        let source = fs::read_to_string(script_path)
+            .map_err(|error| format!("failed reading JS harness: {error}"))?;
+        let harness = format!(
+            "'use strict';\n\
+             globalThis.console = {{ log(value) {{ globalThis.__omsLastOutput = String(value); }} }};\n\
+             {source}"
+        );
+        let mut context = Context::default();
+        context
+            .eval(Source::from_bytes(harness.as_bytes()))
+            .map_err(|error| format!("Boa evaluation failed: {error}"))?;
+        context.run_jobs();
+        let output = context
+            .eval(Source::from_bytes("globalThis.__omsLastOutput"))
+            .map_err(|error| format!("Boa sentinel lookup failed: {error}"))?;
+        if output.is_undefined() {
+            return Err("Boa harness did not emit a sentinel".to_owned());
         }
-        cmd.arg(script_path);
-        let output = cmd.output().map_err(|err| {
-            format!(
-                "failed launching JS runtime `{}` ({}): {err}",
-                self.program.display(),
-                self.kind
-            )
-        })?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() {
-            return Err(format!(
-                "JS runtime `{}` ({}) exited with {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                self.program.display(),
-                self.kind,
-                output.status.code()
-            ));
-        }
-        Ok(stdout)
+        output
+            .to_string(&mut context)
+            .map(|value| value.to_std_string_escaped())
+            .map_err(|error| format!("Boa sentinel conversion failed: {error}"))
     }
-}
-
-fn verify_js_runtime(candidate: &JsRuntime) -> bool {
-    let Ok(temp) = TempDir::new() else {
-        return false;
-    };
-    let probe = temp.path().join("probe.js");
-    let script = "const __p = typeof print === 'function' && typeof console === 'undefined' ? print : console.log; __p(JSON.stringify({ ok: typeof Proxy === 'function' && typeof BigInt === 'function' && typeof ArrayBuffer === 'function' }));";
-    if fs::write(&probe, script).is_err() {
-        return false;
-    }
-    let Ok(out) = candidate.run_file(&probe) else {
-        return false;
-    };
-    out.lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .and_then(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .is_some_and(|val| val.get("ok") == Some(&Value::Bool(true)))
-}
-
-fn find_js_runtime() -> JsRuntime {
-    let mut candidates: Vec<JsRuntime> = Vec::new();
-    let names: &[(&str, &[&str], &str)] = if cfg!(windows) {
-        &[
-            ("node.exe", &[], "node"),
-            ("bun.exe", &[], "bun"),
-            ("deno.exe", &["run", "--no-prompt"], "deno"),
-            ("qjs.exe", &[], "qjs"),
-        ]
-    } else {
-        &[
-            ("node", &[], "node"),
-            ("bun", &[], "bun"),
-            ("deno", &["run", "--no-prompt"], "deno"),
-            ("qjs", &[], "qjs"),
-        ]
-    };
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for (exe, prefix, kind) in names {
-                let full = dir.join(exe);
-                if full.is_file() {
-                    candidates.push(JsRuntime {
-                        program: full,
-                        prefix_args: prefix.iter().map(|item| (*item).to_owned()).collect(),
-                        kind,
-                    });
-                }
-            }
-        }
-    }
-
-    if let Some(home) = std::env::var_os("HOME") {
-        let home_path = PathBuf::from(home);
-        for (dir1, dir2, bin) in [(".local", "bin", "bun"), (".bun", "bin", "bun")] {
-            let candidate = home_path.join(dir1).join(dir2).join(bin);
-            if candidate.is_file() {
-                candidates.push(JsRuntime {
-                    program: candidate,
-                    prefix_args: Vec::new(),
-                    kind: "bun",
-                });
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let win_bun = PathBuf::from(profile)
-            .join(".bun")
-            .join("bin")
-            .join("bun.exe");
-        if win_bun.is_file() {
-            candidates.push(JsRuntime {
-                program: win_bun,
-                prefix_args: Vec::new(),
-                kind: "bun",
-            });
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    for mac_path in [
-        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc",
-        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Resources/jsc",
-    ] {
-        let mac_jsc = PathBuf::from(mac_path);
-        if mac_jsc.is_file() {
-            candidates.push(JsRuntime {
-                program: mac_jsc,
-                prefix_args: Vec::new(),
-                kind: "jsc",
-            });
-        }
-    }
-
-    for candidate in candidates {
-        if verify_js_runtime(&candidate) {
-            return candidate;
-        }
-    }
-
-    panic!(
-        "no working JavaScript runtime (node/bun/deno/qjs/jsc) found to execute actual target-side JS bounders"
-    );
 }
 
 fn find_python3() -> PathBuf {
@@ -259,7 +144,6 @@ sys.stdout.write(mod._wrap_user_rpc_script(user_src, cap))
 
 #[test]
 fn actual_agent_js_evaluate_bounder_enforces_preallocation_caps_in_real_js_runtime() {
-    let runtime = find_js_runtime();
     let temp = TempDir::new().unwrap();
     let harness_path = temp.path().join("agent_eval_regressions.js");
 
@@ -589,8 +473,7 @@ async function assertRejects(label, fn, expectedSubstr) {{
     );
 
     fs::write(&harness_path, harness).unwrap();
-    let stdout = runtime
-        .run_file(&harness_path)
+    let stdout = JsRuntime::run_file(&harness_path)
         .unwrap_or_else(|err| panic!("agent.js executable JS regression failed: {err}"));
     let sentinel = parse_sentinel_json(&stdout);
     assert!(sentinel.get("passed").and_then(Value::as_u64).unwrap_or(0) >= 18);
@@ -598,7 +481,6 @@ async function assertRejects(label, fn, expectedSubstr) {{
 
 #[test]
 fn actual_worker_rpc_wrapper_enforces_preallocation_caps_in_real_js_runtime() {
-    let runtime = find_js_runtime();
     let python = find_python3();
     let temp = TempDir::new().unwrap();
 
@@ -831,7 +713,7 @@ async function assertRejects(label, fn, expectedSubstr) {{
 
     let harness_path = temp.path().join("rpc_wrapper_regressions.js");
     fs::write(&harness_path, harness).unwrap();
-    let stdout = runtime.run_file(&harness_path).unwrap_or_else(|err| {
+    let stdout = JsRuntime::run_file(&harness_path).unwrap_or_else(|err| {
         panic!("_wrap_user_rpc_script executable JS regression failed: {err}")
     });
     let sentinel = parse_sentinel_json(&stdout);
@@ -840,7 +722,6 @@ async function assertRejects(label, fn, expectedSubstr) {{
 
 #[test]
 fn actual_agent_js_scan_write_and_hook_helpers_enforce_bounds_in_real_js_runtime() {
-    let runtime = find_js_runtime();
     let temp = TempDir::new().unwrap();
     let harness_path = temp.path().join("agent_ops_regressions.js");
 
@@ -965,8 +846,7 @@ globalThis.Backtracer = {{ ACCURATE: 1 }};
     );
 
     fs::write(&harness_path, harness).unwrap();
-    let stdout = runtime
-        .run_file(&harness_path)
+    let stdout = JsRuntime::run_file(&harness_path)
         .unwrap_or_else(|err| panic!("agent.js scan/write/hook regression failed: {err}"));
     parse_sentinel_json(&stdout);
 }

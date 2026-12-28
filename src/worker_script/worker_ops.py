@@ -197,6 +197,14 @@ class Worker(WorkerBase):
                 raise WorkerError("spawn cancelled before creating process")
 
             device = self._device(device_key)
+            if (
+                _normalize_device_key(str(device_key)) != "local"
+                and not _device_guarantees_spawn_cleanup_identity(device)
+            ):
+                raise WorkerError(
+                    "spawn is disabled for this non-local device because it does not guarantee "
+                    "a cleanup identity before process creation"
+                )
             pre_spawn_pids, pre_spawn_truncated = self._capture_pre_spawn_pids(
                 device, str(program)
             )
@@ -916,45 +924,50 @@ class Worker(WorkerBase):
             return (b"", True)
         return (raw, False)
 
-    def _dispatch_worker_loop(self, work_queue: "queue.Queue[tuple[Any, dict[str, Any]] | None]") -> None:
+    def _dispatch_worker_loop(self, work_queue: BoundedDispatchQueue) -> None:
         while True:
             item = work_queue.get()
             if item is None:
                 return
-            request_id, request = item
+            request_id, request, _frame_bytes = item
             req_id_str = _normalize_request_id(request_id)
-            is_cancelled = self._consume_cancelled_request(req_id_str) or self._shutting_down.is_set()
-            with self._state_lock:
-                pending = self._pending_spawns.get(req_id_str) if req_id_str else None
-            if is_cancelled:
-                if pending is not None:
-                    emit_aborted = False
-                    with pending.lock:
-                        if not pending.aborted_before_spawn:
-                            pending.aborted_before_spawn = True
-                            emit_aborted = True
-                    pending.cancelled.set()
-                    pending.commit_event.set()
-                    pending.done.set()
-                    if emit_aborted:
-                        self._emit(
-                            {
-                                "event": "spawn_aborted",
-                                "requestId": pending.request_id,
-                                "phase": "before_spawn",
-                            }
-                        )
-                    with self._state_lock:
-                        self._prune_pending_spawns_locked()
-                self._emit_error(request_id, "request cancelled before dispatch")
-                continue
             try:
-                result = self.dispatch(request)
-                self._emit({"id": request_id, "ok": True, "result": result})
-            except WorkerError as exc:
-                self._emit_error(request_id, str(exc))
-            except Exception as exc:
-                self._emit_error(request_id, str(exc))
+                is_cancelled = (
+                    self._is_cancelled_request(req_id_str) or self._shutting_down.is_set()
+                )
+                with self._state_lock:
+                    pending = self._pending_spawns.get(req_id_str) if req_id_str else None
+                if is_cancelled:
+                    if pending is not None:
+                        emit_aborted = False
+                        with pending.lock:
+                            if not pending.aborted_before_spawn:
+                                pending.aborted_before_spawn = True
+                                emit_aborted = True
+                        pending.cancelled.set()
+                        pending.commit_event.set()
+                        pending.done.set()
+                        if emit_aborted:
+                            self._emit(
+                                {
+                                    "event": "spawn_aborted",
+                                    "requestId": pending.request_id,
+                                    "phase": "before_spawn",
+                                }
+                            )
+                        with self._state_lock:
+                            self._prune_pending_spawns_locked()
+                    self._emit_error(request_id, "request cancelled before dispatch")
+                    continue
+                try:
+                    result = self.dispatch(request)
+                    self._emit({"id": request_id, "ok": True, "result": result})
+                except WorkerError as exc:
+                    self._emit_error(request_id, str(exc))
+                except Exception as exc:
+                    self._emit_error(request_id, str(exc))
+            finally:
+                self._complete_dispatch_request(request_id)
 
     def _finalize_cleanup(self) -> None:
         self._shutting_down.set()
@@ -983,8 +996,8 @@ class Worker(WorkerBase):
                 except (OSError, ValueError):
                     pass
 
-        work_queue: queue.Queue[tuple[Any, dict[str, Any]] | None] = queue.Queue(
-            maxsize=self._max_dispatch_queue
+        work_queue = BoundedDispatchQueue(
+            self._max_dispatch_queue, self._max_dispatch_queue_bytes
         )
         worker_thread = threading.Thread(
             target=self._dispatch_worker_loop,
@@ -1038,6 +1051,9 @@ class Worker(WorkerBase):
                     except Exception as exc:
                         self._emit_error(request_id, str(exc))
                     break
+                if not self._register_dispatch_request(request_id):
+                    self._emit_error(request_id, "duplicate in-flight request id")
+                    continue
                 registered_spawn_id: str | None = None
                 if op == "spawn":
                     norm_spawn_id = _normalize_request_id(request_id)
@@ -1058,6 +1074,7 @@ class Worker(WorkerBase):
                             )
                             registered_spawn_id = norm_spawn_id
                         except WorkerError as exc:
+                            self._complete_dispatch_request(request_id)
                             self._emit(
                                 {
                                     "event": "spawn_aborted",
@@ -1068,7 +1085,8 @@ class Worker(WorkerBase):
                             self._emit_error(request_id, str(exc))
                             continue
                 try:
-                    work_queue.put_nowait((request_id, request))
+                    frame_bytes = len(raw_line.rstrip(b"\r\n"))
+                    work_queue.put_nowait((request_id, request), frame_bytes)
                 except queue.Full:
                     if registered_spawn_id is not None:
                         self._remove_pending_spawn(registered_spawn_id)
@@ -1079,9 +1097,12 @@ class Worker(WorkerBase):
                                 "phase": "before_spawn",
                             }
                         )
+                    self._complete_dispatch_request(request_id)
                     self._emit_error(
                         request_id,
-                        f"worker dispatch queue full (cap {self._max_dispatch_queue}); backpressure rejected request",
+                        "worker dispatch queue capacity exceeded "
+                        f"({self._max_dispatch_queue} requests / "
+                        f"{self._max_dispatch_queue_bytes} bytes); backpressure rejected request",
                     )
         finally:
             self._shutting_down.set()
@@ -1091,7 +1112,7 @@ class Worker(WorkerBase):
                 except queue.Empty:
                     break
                 if queued_item is not None:
-                    q_req_id, _ = queued_item
+                    q_req_id, _, _ = queued_item
                     q_id_str = _normalize_request_id(q_req_id)
                     if q_id_str:
                         with self._state_lock:
@@ -1102,6 +1123,7 @@ class Worker(WorkerBase):
                             q_pending.cancelled.set()
                             q_pending.commit_event.set()
                             q_pending.done.set()
+                    self._complete_dispatch_request(q_req_id)
             try:
                 work_queue.put_nowait(None)
             except queue.Full:

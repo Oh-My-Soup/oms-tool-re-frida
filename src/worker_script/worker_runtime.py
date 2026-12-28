@@ -66,6 +66,17 @@ def _normalize_device_key(device_key: str | None) -> str:
     return trimmed.lower()
 
 
+def _device_guarantees_spawn_cleanup_identity(device: Any) -> bool:
+    """Return true only for a device capability asserted by the trusted Frida binding itself."""
+    probe = getattr(device, "supports_spawn_cleanup_identity", None)
+    if not callable(probe):
+        return False
+    try:
+        return probe() is True
+    except Exception:
+        return False
+
+
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
@@ -367,6 +378,49 @@ class PendingSpawn:
         return self.done.is_set() and (not self.cleanup_started or self.cleanup_done.is_set())
 
 
+class BoundedDispatchQueue:
+    def __init__(self, max_count: int, max_bytes: int) -> None:
+        self._queue: queue.Queue[tuple[Any, dict[str, Any], int] | None] = queue.Queue(
+            maxsize=max_count
+        )
+        self._max_bytes = max_bytes
+        self._queued_bytes = 0
+        self._lock = threading.Lock()
+
+    def put_nowait(
+        self, item: tuple[Any, dict[str, Any]] | None, frame_bytes: int = 0
+    ) -> None:
+        if item is None:
+            self._queue.put_nowait(None)
+            return
+        with self._lock:
+            if frame_bytes > self._max_bytes - self._queued_bytes:
+                raise queue.Full
+            self._queued_bytes += frame_bytes
+        try:
+            self._queue.put_nowait((item[0], item[1], frame_bytes))
+        except queue.Full:
+            with self._lock:
+                self._queued_bytes -= frame_bytes
+            raise
+
+    def get(self) -> tuple[Any, dict[str, Any], int] | None:
+        item = self._queue.get()
+        self._release_bytes(item)
+        return item
+
+    def get_nowait(self) -> tuple[Any, dict[str, Any], int] | None:
+        item = self._queue.get_nowait()
+        self._release_bytes(item)
+        return item
+
+    def _release_bytes(self, item: tuple[Any, dict[str, Any], int] | None) -> None:
+        if item is None:
+            return
+        with self._lock:
+            self._queued_bytes -= item[2]
+
+
 class WorkerBase:
     def __init__(self) -> None:
         self._stdout_lock = threading.Lock()
@@ -374,6 +428,7 @@ class WorkerBase:
         self._sessions: OrderedDict[str, SessionRecord] = OrderedDict()
         self._script_owner: dict[str, str] = {}
         self._pending_spawns: OrderedDict[str, PendingSpawn] = OrderedDict()
+        self._active_requests: set[str] = set()
         self._cancelled_requests: OrderedDict[str, bool] = OrderedDict()
         self._shutting_down = threading.Event()
         self._messages: deque[tuple[dict[str, Any], int]] = deque()
@@ -389,11 +444,20 @@ class WorkerBase:
             1,
             HARD_MAX_DISPATCH_QUEUE,
         )
-        self._max_cancelled_requests = _env_int(
+        self._max_dispatch_queue_bytes = _env_int(
+            "OMS_FRIDA_MAX_DISPATCH_QUEUE_BYTES",
+            HARD_MAX_DISPATCH_QUEUE_BYTES,
+            1024,
+            HARD_MAX_DISPATCH_QUEUE_BYTES,
+        )
+        configured_cancelled_requests = _env_int(
             "OMS_FRIDA_MAX_CANCELLED_REQUESTS",
             HARD_MAX_CANCELLED_REQUESTS,
             1,
             HARD_MAX_CANCELLED_REQUESTS,
+        )
+        self._max_cancelled_requests = max(
+            configured_cancelled_requests, self._max_dispatch_queue + 1
         )
         self._max_pending_spawns = _env_int(
             "OMS_FRIDA_MAX_PENDING_SPAWNS",
@@ -461,6 +525,24 @@ class WorkerBase:
                 return f"{prefix}-g{self._worker_generation}-{self._counter}"
             return f"{prefix}-p{os.getpid()}-{self._counter}"
 
+    def _register_dispatch_request(self, request_id: Any) -> bool:
+        norm = _normalize_request_id(request_id)
+        if not norm:
+            return True
+        with self._state_lock:
+            if norm in self._active_requests:
+                return False
+            self._active_requests.add(norm)
+            return True
+
+    def _complete_dispatch_request(self, request_id: Any) -> None:
+        norm = _normalize_request_id(request_id)
+        if not norm:
+            return
+        with self._state_lock:
+            self._active_requests.discard(norm)
+            self._cancelled_requests.pop(norm, None)
+
     def _record_cancelled_request(self, target_id: str) -> None:
         norm = _normalize_request_id(target_id)
         if not norm:
@@ -471,21 +553,32 @@ class WorkerBase:
             else:
                 self._cancelled_requests[norm] = True
             while len(self._cancelled_requests) > self._max_cancelled_requests:
-                self._cancelled_requests.popitem(last=False)
+                removable = next(
+                    (
+                        request_id
+                        for request_id in self._cancelled_requests
+                        if request_id not in self._active_requests
+                    ),
+                    None,
+                )
+                if removable is None:
+                    raise WorkerError("active cancelled request bookkeeping exceeded hard cap")
+                self._cancelled_requests.pop(removable, None)
 
-    def _consume_cancelled_request(self, request_id: str) -> bool:
+    def _is_cancelled_request(self, request_id: str) -> bool:
         norm = _normalize_request_id(request_id)
         if not norm:
             return False
         with self._state_lock:
-            return bool(self._cancelled_requests.pop(norm, False))
+            return norm in self._cancelled_requests
 
     def _prune_cancelled_request(self, request_id: str) -> None:
         norm = _normalize_request_id(request_id)
         if not norm:
             return
         with self._state_lock:
-            self._cancelled_requests.pop(norm, None)
+            if norm not in self._active_requests:
+                self._cancelled_requests.pop(norm, None)
 
     def _prune_pending_spawns_locked(self, max_completed_keep: int = 8) -> None:
         completed_ids = [

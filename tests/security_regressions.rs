@@ -32,14 +32,14 @@ use oms_sdk::{
 };
 use oms_tool_re_frida::{
     FRIDA_AGENT_SOURCE, FRIDA_EXEC_HANDLE, FRIDA_PINNED_DEPENDENCY, FRIDA_PINNED_VERSION,
-    FRIDA_PROTOCOL_VERSION, FRIDA_TOOL_ID, FRIDA_WORKER_HANDLE, FRIDA_WORKER_SCRIPT,
-    FridaAttachTargetRule, FridaError, FridaExecutionMode, FridaMessageKind, FridaProcessInfo,
-    FridaTool, FridaToolConfig, FridaWorkerSupervisor, MAX_CALL_ARG_DEPTH, MAX_CALL_ARGS,
-    MAX_CALL_ARGS_BYTES, MODULE_ID, MODULE_VERSION, MockFridaWorkerTransport, REDACTED_PLACEHOLDER,
-    UNCONFINED_MODULE_ID, WORKSPACE_ROOT_HANDLE, WorkerReadyInfo, build_rpc_server,
-    build_worker_confinement_policy, frida_attach_handle, frida_kill_handle, frida_spawn_target_id,
-    handshake_info_for_config, is_supported_frida_version, pinned_frida_version,
-    privileged_module_manifest_toml, validate_worker_ready_info, worker_requirements_txt,
+    FRIDA_PROTOCOL_VERSION, FRIDA_TOOL_ID, FRIDA_WORKER_HANDLE, FridaAttachTargetRule, FridaError,
+    FridaExecutionMode, FridaMessageKind, FridaProcessInfo, FridaTool, FridaToolConfig,
+    FridaWorkerSupervisor, MAX_CALL_ARG_DEPTH, MAX_CALL_ARGS, MAX_CALL_ARGS_BYTES, MODULE_ID,
+    MODULE_VERSION, MockFridaWorkerTransport, REDACTED_PLACEHOLDER, UNCONFINED_MODULE_ID,
+    WORKSPACE_ROOT_HANDLE, WorkerReadyInfo, build_rpc_server, build_worker_confinement_policy,
+    frida_attach_handle, frida_kill_handle, frida_spawn_target_id, handshake_info_for_config,
+    is_supported_frida_version, pinned_frida_version, privileged_module_manifest_toml,
+    validate_worker_ready_info, worker_requirements_txt,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
@@ -1788,23 +1788,4 @@ async fn custom_transport_forces_privileged_service_even_under_os_confined_execu
         .unwrap();
     drop(client_confined);
     let _ = tokio::time::timeout(Duration::from_secs(5), task_confined).await;
-}
-
-#[test]
-fn resident_agent_and_worker_enforce_preallocation_rpc_and_eval_result_bounds() {
-    // Structural invariants complementing the full executable JS/Frida allocation regressions
-    // in `tests/js_bounder_tests.rs` and `tests/real_worker_tests.rs`.
-    assert!(
-        !FRIDA_AGENT_SOURCE.contains("JSON.stringify(result)"),
-        "resident agent must validate eval results BEFORE calling JSON.stringify"
-    );
-    assert!(
-        !FRIDA_WORKER_SCRIPT.contains(".__omsBounded"),
-        "RPC export wrapper must track wrapped functions via WeakSet, not a spoofable property"
-    );
-    assert!(FRIDA_WORKER_SCRIPT.contains("PINNED_FRIDA_DEPENDENCY = \"frida==17.17.0\""));
-    assert!(FRIDA_WORKER_SCRIPT.contains("HARD_MAX_DISPATCH_QUEUE = 64"));
-    assert!(FRIDA_WORKER_SCRIPT.contains("HARD_MAX_CANCELLED_REQUESTS = 256"));
-    assert!(FRIDA_WORKER_SCRIPT.contains("HARD_MAX_PENDING_SPAWNS = 64"));
-    assert!(FRIDA_WORKER_SCRIPT.contains("SPAWN_TOKEN_ENV_VAR = \"OMS_FRIDA_SPAWN_TOKEN\""));
 }

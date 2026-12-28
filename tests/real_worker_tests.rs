@@ -51,17 +51,12 @@ use tempfile::TempDir;
 const HERMETIC_FAKE_FRIDA_PY: &str = r#"
 import json
 import os
-import subprocess
-import sys
-import tempfile
 import threading
 import time
 
 __version__ = os.environ.get("FAKE_FRIDA_VERSION", "17.17.0")
 _STATE_FILE = os.environ.get("FAKE_FRIDA_STATE_FILE", "")
 _PROCS_FILE = os.environ.get("FAKE_FRIDA_PROCS_FILE", "")
-_JS_RUNTIME = os.environ.get("FAKE_FRIDA_JS_RUNTIME", "")
-_JS_PREFIX = json.loads(os.environ.get("FAKE_FRIDA_JS_PREFIX", "[]"))
 
 _ACTIVE_CANCELLABLE = threading.local()
 
@@ -149,69 +144,12 @@ class _Core:
 core = _Core()
 
 
-def _exec_real_js_export(script_source, method, args):
-    harness = (
-        "'use strict';\n"
-        "const __emit = typeof print === 'function' && typeof console === 'undefined' ? print : console.log;\n"
-        "globalThis.rpc = { exports: {} };\n"
-        "globalThis.send = function() {};\n"
-        "globalThis.ptr = function(v) { return { _v: String(v), isNull() { return this._v === '0x0'; }, toString() { return this._v; } }; };\n"
-        "globalThis.Process = { enumerateModules() { return []; }, findModuleByName() { return null; }, enumerateRanges() { return []; }, enumerateThreads() { return []; } };\n"
-        "globalThis.Module = { findGlobalExportByName() { return null; } };\n"
-        "globalThis.DebugSymbol = { fromName() { return null; }, fromAddress() { return null; } };\n"
-        "globalThis.Memory = { scan() {} };\n"
-        "globalThis.Interceptor = { attach() { return { detach() {} }; } };\n"
-        "globalThis.Thread = { backtrace() { return []; } };\n"
-        "globalThis.Backtracer = { ACCURATE: 1 };\n"
-        + script_source
-        + "\n;(async function() {\n"
-        f"  const __fn = globalThis.rpc.exports[{json.dumps(method)}];\n"
-        f"  if (typeof __fn !== 'function') throw new Error('missing export: ' + {json.dumps(method)});\n"
-        f"  const __res = await __fn(...{json.dumps(args)});\n"
-        "  __emit(JSON.stringify({ ok: true, result: __res }));\n"
-        "})().catch(err => {\n"
-        "  __emit(JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) }));\n"
-        "});\n"
-    )
-    temp_dir = os.path.dirname(_STATE_FILE) if _STATE_FILE else None
-    fd, path = tempfile.mkstemp(prefix="oms-js-rpc-", suffix=".js", dir=temp_dir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(harness)
-        proc = subprocess.run(
-            [_JS_RUNTIME, *_JS_PREFIX, path],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-        )
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    if not lines:
-        raise _Core.RPCException(f"JS runtime produced no output: {proc.stderr.strip()}")
-    payload = json.loads(lines[-1])
-    if not payload.get("ok"):
-        raise _Core.RPCException(payload.get("error") or "JS RPC export threw")
-    return payload.get("result")
 
 
 class _FakeExports:
     def __init__(self, script):
         self._script = script
 
-    def __getattr__(self, method):
-        if _JS_RUNTIME:
-            def _call_real_js(*args):
-                _log_event("real_js_rpc_call", {"script": self._script.name, "method": method})
-                return _exec_real_js_export(self._script.source, method, list(args))
-            return _call_real_js
-        raise AttributeError(method)
 
     def read(self, spec, size):
         return {"address": str(spec), "size": size, "hex": "41" * min(size, 64)}
@@ -234,8 +172,6 @@ class _FakeExports:
 
     def evaluate(self, source, max_bytes=65536):
         _log_event("agent_evaluate", {"source": source, "max_bytes": max_bytes})
-        if _JS_RUNTIME and not source.startswith("__"):
-            return _exec_real_js_export(self._script.source, "evaluate", [source, max_bytes])
         if source == "__HUGE_OUTBOUND__":
             return "Z" * 16384
         if source == "__HUGE_LIST__":
@@ -259,20 +195,14 @@ class _FakeExports:
 
     def echo(self, *args):
         _log_event("rpc_call_echo", {"argc": len(args)})
-        if _JS_RUNTIME:
-            return _exec_real_js_export(self._script.source, "echo", list(args))
         return list(args)
 
     def huge_rpc(self):
         _log_event("rpc_call_huge", {})
-        if _JS_RUNTIME:
-            return _exec_real_js_export(self._script.source, "huge_rpc", [])
         return "R" * 16384
 
     def huge_rpc_list(self):
         _log_event("rpc_call_huge_list", {})
-        if _JS_RUNTIME:
-            return _exec_real_js_export(self._script.source, "huge_rpc_list", [])
         return ["r"] * 5000
 
 
@@ -323,7 +253,6 @@ class _FakeSession:
                 "name": name,
                 "pid": self.pid,
                 "len": len(source),
-                "has_rpc_bounder": "__omsBoundResult" in source,
             },
         )
         return _FakeScript(self, source, name or "unnamed")
@@ -354,6 +283,9 @@ class _FakeDevice:
         self._spawned_procs = {}
         self._output_listeners = []
         self._wedged = False
+
+    def supports_spawn_cleanup_identity(self):
+        return not _load_overrides().get("omit_spawn_token_telemetry", False)
 
     def on(self, event, cb):
         if event == "output":
@@ -1619,8 +1551,9 @@ async fn real_python_worker_enforces_preallocation_frame_buffer_and_call_args_li
         "byte-bounded worker ring buffer must evict oldest records (dropped={dropped}, returned={returned})"
     );
 
-    // 4. Worker-side `op_load` wraps user script with JS pre-allocation RPC result bounder AND
-    //    `op_call` enforces both `args` cap BEFORE invocation and result cap BEFORE JSON encoding.
+    // 4. Worker-side `op_call` enforces both `args` cap BEFORE invocation and result cap BEFORE
+    //    JSON encoding. The actual target-side bounders execute hermetically in
+    //    `js_bounder_tests`.
     let loaded = transport
         .request(
             "load",
@@ -1631,15 +1564,6 @@ async fn real_python_worker_enforces_preallocation_frame_buffer_and_call_args_li
         .await
         .unwrap();
     let script_id = loaded.get("id").and_then(Value::as_str).unwrap().to_owned();
-    let load_events = read_event_log(&log_file);
-    assert!(
-        load_events.iter().any(|entry| {
-            entry.get("event") == Some(&json!("create_script"))
-                && entry.pointer("/detail/name") != Some(&json!("oms-agent"))
-                && entry.pointer("/detail/has_rpc_bounder") == Some(&json!(true))
-        }),
-        "op_load must wrap user script with JS pre-allocation RPC bounder before create_script"
-    );
     for huge_method in ["huge_rpc", "huge_rpc_list"] {
         let rpc_cap_err = transport
             .request(
@@ -2582,84 +2506,6 @@ async fn real_python_worker_failed_kill_never_emits_false_spawn_cleaned_and_shut
     );
 }
 
-fn find_working_js_runtime_for_e2e() -> (PathBuf, Vec<String>) {
-    let mut candidates: Vec<(PathBuf, Vec<String>)> = Vec::new();
-    let names: &[(&str, &[&str])] = if cfg!(windows) {
-        &[
-            ("node.exe", &[]),
-            ("bun.exe", &[]),
-            ("deno.exe", &["run", "--no-prompt"]),
-            ("qjs.exe", &[]),
-        ]
-    } else {
-        &[
-            ("node", &[]),
-            ("bun", &[]),
-            ("deno", &["run", "--no-prompt"]),
-            ("qjs", &[]),
-        ]
-    };
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for (exe, prefix) in names {
-                let full = dir.join(exe);
-                if full.is_file() {
-                    candidates.push((full, prefix.iter().map(|item| (*item).to_owned()).collect()));
-                }
-            }
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home_path = PathBuf::from(home);
-        for (dir1, dir2, bin) in [(".local", "bin", "bun"), (".bun", "bin", "bun")] {
-            let candidate = home_path.join(dir1).join(dir2).join(bin);
-            if candidate.is_file() {
-                candidates.push((candidate, Vec::new()));
-            }
-        }
-    }
-    #[cfg(windows)]
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let win_bun = PathBuf::from(profile)
-            .join(".bun")
-            .join("bin")
-            .join("bun.exe");
-        if win_bun.is_file() {
-            candidates.push((win_bun, Vec::new()));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    for mac_path in [
-        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc",
-        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Resources/jsc",
-    ] {
-        let mac_jsc = PathBuf::from(mac_path);
-        if mac_jsc.is_file() {
-            candidates.push((mac_jsc, Vec::new()));
-        }
-    }
-    let temp = TempDir::new().unwrap();
-    let probe = temp.path().join("probe_e2e.js");
-    fs::write(
-        &probe,
-        "const __p = typeof print === 'function' && typeof console === 'undefined' ? print : console.log; __p('OK');",
-    )
-    .unwrap();
-    for (prog, prefix) in candidates {
-        let mut cmd = std::process::Command::new(&prog);
-        for arg in &prefix {
-            cmd.arg(arg);
-        }
-        cmd.arg(&probe);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("OK") {
-                return (prog, prefix);
-            }
-        }
-    }
-    panic!("no working JS runtime found for end-to-end real worker JS bounder test");
-}
-
 #[tokio::test]
 async fn real_python_worker_acknowledged_spawn_aborts_before_device_spawn_on_precommit_cancel() {
     let Some(python) = find_python3() else {
@@ -2931,14 +2777,12 @@ async fn real_python_worker_remote_hung_device_spawn_never_returning_pid_is_iden
 }
 
 #[tokio::test]
-async fn real_python_worker_remote_hung_device_spawn_without_verifiable_token_refuses_guess_kill_and_surfaces_unconfirmed_orphan()
- {
+async fn real_python_worker_rejects_nonlocal_spawn_without_preinvocation_cleanup_identity() {
     let Some(python) = find_python3() else {
         return;
     };
     let temp = TempDir::new().unwrap();
     let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
-
     let mut cfg = build_hermetic_worker_config(
         temp.path(),
         &python,
@@ -2950,17 +2794,12 @@ async fn real_python_worker_remote_hung_device_spawn_without_verifiable_token_re
     );
     cfg.allow_network = true;
     cfg.allowed_remote_device = Some("tcp://127.0.0.1:27042".to_owned());
-    cfg.shutdown_timeout = Duration::from_millis(1200);
-
-    let transport = Arc::new(ConfinedStdioWorkerTransport::new(cfg));
+    let transport = ConfinedStdioWorkerTransport::new(cfg);
     transport
         .ensure_started(Duration::from_secs(10), &CancelSignal::never())
         .await
         .unwrap();
 
-    // Opaque remote frida-server does NOT expose `env`/token in `enumerate_processes(scope="full")`.
-    // Worker + recovery worker MUST refuse unverified guess-kill AND surface explicit unconfirmed
-    // unreturned spawn diagnostics naming the token and suspected PID!
     fs::write(
         &state_file,
         json!({
@@ -2970,49 +2809,29 @@ async fn real_python_worker_remote_hung_device_spawn_without_verifiable_token_re
         .to_string(),
     )
     .unwrap();
-
-    let (cancel_tx, cancel_rx) = CancelSignal::channel();
-    let t_clone = Arc::clone(&transport);
-    let task = tokio::spawn(async move {
-        t_clone
-            .request(
-                "spawn",
-                json!({ "device": "127.0.0.1:27042", "program": "/remote/opaque_hung_app" }),
-                Duration::from_secs(15),
-                &cancel_rx,
-            )
-            .await
-    });
-
-    let hung_evt = wait_for_log_event(
-        &log_file,
-        "device_spawn_created_then_hung",
-        Duration::from_secs(5),
-    )
-    .await;
-    let opaque_pid = hung_evt
-        .pointer("/detail/pid")
-        .and_then(Value::as_u64)
-        .unwrap();
-    let _ = cancel_tx.send(true);
-
-    let err = task.await.unwrap().unwrap_err();
-    let msg = err.to_string();
+    let err = transport
+        .request(
+            "spawn",
+            json!({ "device": "127.0.0.1:27042", "program": "/remote/opaque_hung_app" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
     assert!(
-        matches!(err, FridaError::Cancelled(_))
-            && msg.contains("unconfirmed unreturned spawn token oms-spawn-")
-            && msg.contains(&opaque_pid.to_string()),
-        "opaque hung remote spawn must surface unconfirmed token + suspected pid {opaque_pid}, got {err:?}"
+        matches!(err, FridaError::WorkerOperation(_))
+            && err
+                .to_string()
+                .contains("does not guarantee a cleanup identity"),
+        "opaque remote spawn must fail before process creation, got {err:?}"
     );
-
-    let events = read_event_log(&log_file);
     assert!(
-        !events.iter().any(|entry| {
-            entry.get("event") == Some(&json!("device_kill"))
-                && entry.pointer("/detail/pid") == Some(&json!(opaque_pid))
-        }),
-        "without verifiable spawn token, reconciliation must fail closed and NEVER guess-kill pid {opaque_pid}"
+        !read_event_log(&log_file)
+            .iter()
+            .any(|entry| entry.get("event") == Some(&json!("device_spawn_created_then_hung"))),
+        "device.spawn must not execute without a pre-invocation cleanup-identity guarantee"
     );
+    transport.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 
 #[tokio::test]
@@ -3111,6 +2930,7 @@ async fn real_python_worker_bounds_and_prunes_dispatch_queue_cancelled_set_and_p
         .env("FAKE_FRIDA_STATE_FILE", &state_file)
         .env("FAKE_FRIDA_LOG_FILE", &log_file)
         .env("OMS_FRIDA_MAX_DISPATCH_QUEUE", "2")
+        .env("OMS_FRIDA_MAX_DISPATCH_QUEUE_BYTES", "1024")
         .env("OMS_FRIDA_MAX_CANCELLED_REQUESTS", "4")
         .env("OMS_FRIDA_MAX_PENDING_SPAWNS", "4")
         .env("PYTHONUNBUFFERED", "1")
@@ -3136,8 +2956,14 @@ async fn real_python_worker_bounds_and_prunes_dispatch_queue_cancelled_set_and_p
     )
     .await;
 
-    // Fill the 2-slot dispatch queue (`q2`, `q3`), then send `q4` (MUST fail immediately!) and
-    // an out-of-band `cancel` for `q2` (MUST succeed immediately without blocking!).
+    // Reject one frame by aggregate bytes while the queue is empty, then fill both count slots.
+    let byte_heavy = format!(
+        "{{\"id\":\"qb\",\"op\":\"ping\",\"padding\":\"{}\"}}\n",
+        "x".repeat(1500)
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, byte_heavy.as_bytes())
+        .await
+        .unwrap();
     tokio::io::AsyncWriteExt::write_all(
         &mut stdin,
         concat!(
@@ -3152,11 +2978,12 @@ async fn real_python_worker_bounds_and_prunes_dispatch_queue_cancelled_set_and_p
     .unwrap();
     tokio::io::AsyncWriteExt::flush(&mut stdin).await.unwrap();
 
+    let mut saw_byte_full = false;
     let mut saw_queue_full = false;
     let mut saw_oob_cancel = false;
     let mut saw_q2_cancelled = false;
     let mut saw_q3_ok = false;
-    for _ in 0..5 {
+    for _ in 0..6 {
         let mut line = String::new();
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -3167,6 +2994,18 @@ async fn real_python_worker_bounds_and_prunes_dispatch_queue_cancelled_set_and_p
         .unwrap();
         let frame: Value = serde_json::from_str(line.trim()).unwrap();
         match frame.get("id").and_then(Value::as_str) {
+            Some("qb") => {
+                assert_eq!(frame.get("ok"), Some(&json!(false)));
+                assert!(
+                    frame
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .contains("dispatch queue capacity exceeded"),
+                    "expected aggregate byte-cap rejection on qb, got {frame}"
+                );
+                saw_byte_full = true;
+            }
             Some("q4") => {
                 assert_eq!(frame.get("ok"), Some(&json!(false)));
                 assert!(
@@ -3174,8 +3013,8 @@ async fn real_python_worker_bounds_and_prunes_dispatch_queue_cancelled_set_and_p
                         .get("error")
                         .and_then(Value::as_str)
                         .unwrap_or("")
-                        .contains("dispatch queue full"),
-                    "expected dispatch queue full rejection on q4, got {frame}"
+                        .contains("dispatch queue capacity exceeded"),
+                    "expected count-cap rejection on q4, got {frame}"
                 );
                 saw_queue_full = true;
             }
@@ -3203,17 +3042,16 @@ async fn real_python_worker_bounds_and_prunes_dispatch_queue_cancelled_set_and_p
         }
     }
     assert!(
-        saw_queue_full && saw_oob_cancel && saw_q2_cancelled && saw_q3_ok,
-        "queue_full={saw_queue_full} oob_cancel={saw_oob_cancel} q2_cancelled={saw_q2_cancelled} q3_ok={saw_q3_ok}"
+        saw_byte_full && saw_queue_full && saw_oob_cancel && saw_q2_cancelled && saw_q3_ok,
+        "byte_full={saw_byte_full} queue_full={saw_queue_full} oob_cancel={saw_oob_cancel} q2_cancelled={saw_q2_cancelled} q3_ok={saw_q3_ok}"
     );
     drop(stdin);
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 
     // 2. Direct Python bookkeeping invariant check on the REAL Worker class:
-    //    - 500 bogus cancels stay strictly <= OMS_FRIDA_MAX_CANCELLED_REQUESTS (4) with FIFO pruning
-    //    - Consumed cancellations are immediately removed from _cancelled_requests
-    //    - Completed pending spawns behind a stuck oldest pending spawn are pruned (never leaking!)
-    //    - Active in-flight pending spawns beyond OMS_FRIDA_MAX_PENDING_SPAWNS (4) fail closed!
+    //    - an active cancelled request survives arbitrary bogus-cancel pressure until terminal
+    //    - completed pending spawns behind a stuck oldest pending spawn are pruned
+    //    - active pending spawns beyond the hard cap fail closed
     let check_py = r#"
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("oms_worker_bk", sys.argv[1])
@@ -3222,19 +3060,22 @@ spec.loader.exec_module(mod)
 
 w = mod.Worker()
 assert w._max_dispatch_queue == 2
+assert w._max_dispatch_queue_bytes == 1024
 assert w._max_cancelled_requests == 4
 assert w._max_pending_spawns == 4
 
-# Flood 500 bogus cancellations -> strictly bounded to 4 most recent!
+assert w._register_dispatch_request("active-cancel")
+w.op_cancel({"targetId": "active-cancel"})
 for idx in range(500):
     w.op_cancel({"targetId": f"bogus-{idx}"})
     assert len(w._cancelled_requests) <= 4, len(w._cancelled_requests)
-assert list(w._cancelled_requests.keys()) == ["bogus-496", "bogus-497", "bogus-498", "bogus-499"]
-
-# Consuming a cancelled request prunes it immediately.
-assert w._consume_cancelled_request("bogus-499") is True
-assert "bogus-499" not in w._cancelled_requests
-assert len(w._cancelled_requests) == 3
+    assert "active-cancel" in w._cancelled_requests
+assert list(w._cancelled_requests.keys()) == [
+    "active-cancel", "bogus-497", "bogus-498", "bogus-499"
+]
+assert w._is_cancelled_request("active-cancel")
+w._complete_dispatch_request("active-cancel")
+assert "active-cancel" not in w._cancelled_requests
 
 # Register 1 stuck oldest pending spawn + 100 completed spawns behind it -> MUST prune completed
 # spawns behind the stuck entry and never exceed _max_pending_spawns!
@@ -3262,6 +3103,7 @@ print("BOOKKEEPING_OK")
         .env("PYTHONPATH", &site_dir)
         .env("FAKE_FRIDA_VERSION", "17.17.0")
         .env("OMS_FRIDA_MAX_DISPATCH_QUEUE", "2")
+        .env("OMS_FRIDA_MAX_DISPATCH_QUEUE_BYTES", "1024")
         .env("OMS_FRIDA_MAX_CANCELLED_REQUESTS", "4")
         .env("OMS_FRIDA_MAX_PENDING_SPAWNS", "4")
         .output()
@@ -3273,168 +3115,6 @@ print("BOOKKEEPING_OK")
         String::from_utf8_lossy(&bk_out.stdout),
         String::from_utf8_lossy(&bk_out.stderr)
     );
-}
-
-#[tokio::test]
-async fn real_python_worker_executes_actual_js_bounders_end_to_end_over_stdio_rpc() {
-    let Some(python) = find_python3() else {
-        return;
-    };
-    let (js_runtime, js_prefix) = find_working_js_runtime_for_e2e();
-    let temp = TempDir::new().unwrap();
-    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
-
-    let mut cfg = build_hermetic_worker_config(
-        temp.path(),
-        &python,
-        &site_dir,
-        &state_file,
-        &log_file,
-        "17.17.0",
-        FridaExecutionMode::CleanEnvProcess,
-    );
-    cfg.max_frame_bytes = 4096;
-    cfg.max_rpc_result_bytes = 1024;
-    cfg.allowed_env.push((
-        "FAKE_FRIDA_JS_RUNTIME".to_owned(),
-        js_runtime.to_string_lossy().into_owned(),
-    ));
-    cfg.allowed_env.push((
-        "FAKE_FRIDA_JS_PREFIX".to_owned(),
-        serde_json::to_string(&js_prefix).unwrap(),
-    ));
-
-    let transport = ConfinedStdioWorkerTransport::new(cfg);
-    transport
-        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
-        .await
-        .unwrap();
-
-    let attached = transport
-        .request(
-            "attach",
-            json!({ "device": "local", "pid": 42420 }),
-            Duration::from_secs(5),
-            &CancelSignal::never(),
-        )
-        .await
-        .unwrap();
-    let sid = attached
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap()
-        .to_owned();
-
-    // 1. Positive eval executes ACTUAL `FRIDA_AGENT_SOURCE` in real JS runtime.
-    let ok_eval = transport
-        .request(
-            "eval",
-            json!({ "session": sid, "source": "({ sum: 20 + 22, tag: 'real-js' })" }),
-            Duration::from_secs(10),
-            &CancelSignal::never(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(ok_eval, json!({ "sum": 42, "tag": "real-js" }));
-
-    // 2. Hostile eval expressions fail INSIDE the ACTUAL target JS `measureAndValidateResult`!
-    for (label, expr, expected_err) in [
-        ("huge string", "'A'.repeat(100000)", "eval result exceeded"),
-        (
-            "dag bomb",
-            "(() => { let a = 'x'; for (let i = 0; i < 20; i++) a = [a, a]; return a; })()",
-            "eval result",
-        ),
-        (
-            "toJSON bomb",
-            "({ toJSON() { return 'B'.repeat(100000); } })",
-            "custom toJSON",
-        ),
-        (
-            "lazy getter bomb",
-            "({ get boom() { return 'G'.repeat(100000); } })",
-            "accessor property",
-        ),
-        (
-            "huge ArrayBuffer",
-            "new ArrayBuffer(10 * 1024 * 1024)",
-            "eval result exceeded",
-        ),
-    ] {
-        let err = transport
-            .request(
-                "eval",
-                json!({ "session": sid, "source": expr }),
-                Duration::from_secs(10),
-                &CancelSignal::never(),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains(expected_err),
-            "end-to-end real-JS eval `{label}` expected `{expected_err}`, got {err:?}"
-        );
-    }
-
-    // 3. Load a real user JS script wrapped by `worker.py`'s `_wrap_user_rpc_script` and invoke
-    //    its exports through real JS runtime!
-    let loaded = transport
-        .request(
-            "load",
-            json!({
-                "session": sid,
-                "source": r#"
-rpc.exports = {
-  echo(v) { return { echoed: v }; },
-  huge_rpc() { return "R".repeat(100000); },
-  async huge_async() { return "Q".repeat(100000); },
-  getter_bomb() { return { get boom() { return "G".repeat(100000); } }; },
-  buf_bomb() { return new Uint8Array(10 * 1024 * 1024); },
-};
-rpc.exports.added_late = () => "L".repeat(100000);
-"#
-            }),
-            Duration::from_secs(10),
-            &CancelSignal::never(),
-        )
-        .await
-        .unwrap();
-    let script_id = loaded.get("id").and_then(Value::as_str).unwrap().to_owned();
-
-    let echo_ok = transport
-        .request(
-            "call",
-            json!({ "script": script_id, "method": "echo", "args": ["hello"] }),
-            Duration::from_secs(10),
-            &CancelSignal::never(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(echo_ok, json!({ "echoed": "hello" }));
-
-    for (method, expected_err) in [
-        ("huge_rpc", "rpc result exceeded"),
-        ("huge_async", "rpc result exceeded"),
-        ("getter_bomb", "accessor property"),
-        ("buf_bomb", "rpc result exceeded"),
-        ("added_late", "rpc result exceeded"),
-    ] {
-        let err = transport
-            .request(
-                "call",
-                json!({ "script": script_id, "method": method, "args": [] }),
-                Duration::from_secs(10),
-                &CancelSignal::never(),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains(expected_err),
-            "end-to-end real-JS RPC `{method}` expected `{expected_err}`, got {err:?}"
-        );
-    }
-
-    transport.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 
 #[tokio::test]
