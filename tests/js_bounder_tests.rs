@@ -243,10 +243,19 @@ async function assertRejects(label, fn, expectedSubstr) {{
   assertThrows('unpaired surrogate amplification', () => rpc.exports.evaluate('"\\uD800".repeat(300)', 1024), 'byte cap');
   passed++;
 
-  // 5. Huge sparse array (10,000,000 length) rejected in O(1) without iterating 10M entries.
-  const t0 = Date.now();
-  assertThrows('sparse 10M array', () => rpc.exports.evaluate('new Array(10000000)', 1024), 'byte cap');
-  if (Date.now() - t0 > 1000) throw new Error('sparse array check was not O(1)');
+  // 5. Huge sparse array (10,000,000 length) rejected in O(1) BEFORE inspecting even index 0!
+  globalThis.__sparseElemHits = 0;
+  assertThrows(
+    'sparse 10M array',
+    () => rpc.exports.evaluate(
+      '(() => {{ const a = new Array(10000000); Object.defineProperty(a, 0, {{ enumerable: true, get() {{ globalThis.__sparseElemHits++; return 1; }} }}); return a; }})()',
+      1024
+    ),
+    'byte cap'
+  );
+  if (globalThis.__sparseElemHits !== 0) {{
+    throw new Error('sparse array length check inspected elements instead of failing in O(1)');
+  }}
   passed++;
 
   // 6. Deep nesting (> MAX_RESULT_DEPTH = 32) rejected.
@@ -257,14 +266,20 @@ async function assertRejects(label, fn, expectedSubstr) {{
   );
   passed++;
 
-  // 7. Exponential DAG blowup bomb (2^20 = 1,048,576 leaf visits) stopped at MAX_RESULT_NODES.
-  const tDag = Date.now();
+  // 7. Exponential DAG blowup bomb (2^20 = 1,048,576 leaf visits) stops deterministically at
+  //    MAX_RESULT_NODES (4096) long before traversing the right half of the DAG.
+  globalThis.__dagRightBranchHits = 0;
   assertThrows(
     'dag blowup bomb',
-    () => rpc.exports.evaluate('(() => {{ let a = "x"; for (let i = 0; i < 20; i++) a = [a, a]; return a; }})()', 65536),
-    'cap'
+    () => rpc.exports.evaluate(
+      '(() => {{ let left = "x"; for (let i = 0; i < 19; i++) left = [left, left]; const right = {{ get sentinel() {{ globalThis.__dagRightBranchHits++; return "z"; }} }}; return [left, right]; }})()',
+      65536
+    ),
+    'node count exceeded cap 4096'
   );
-  if (Date.now() - tDag > 1500) throw new Error('DAG blowup was not bounded promptly');
+  if (globalThis.__dagRightBranchHits !== 0) {{
+    throw new Error('DAG blowup traversed past MAX_RESULT_NODES into right branch');
+  }}
   passed++;
 
   // 8. Circular reference rejected.
@@ -461,6 +476,340 @@ async function assertRejects(label, fn, expectedSubstr) {{
   }}
   passed++;
 
+  // 19. ArrayBuffer / Uint8Array / DataView Symbol.species 10 MiB bypass MUST fail closed!
+  {{
+    const origAbSpeciesDesc = Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species);
+    const origTaSpeciesDesc = Object.getOwnPropertyDescriptor(Uint8Array, Symbol.species);
+    const origTaSet = Uint8Array.prototype.set;
+    const origTaIter = Uint8Array.prototype[Symbol.iterator];
+    globalThis.__speciesHits = 0;
+    let taSetHits = 0;
+    let taIterHits = 0;
+    try {{
+      Object.defineProperty(ArrayBuffer, Symbol.species, {{
+        configurable: true,
+        value: function() {{
+          globalThis.__speciesHits++;
+          return new ArrayBuffer(10 * 1024 * 1024);
+        }},
+      }});
+      Object.defineProperty(Uint8Array, Symbol.species, {{
+        configurable: true,
+        value: function() {{
+          globalThis.__speciesHits++;
+          return new Uint8Array(10 * 1024 * 1024);
+        }},
+      }});
+      Uint8Array.prototype.set = function() {{
+        taSetHits++;
+      }};
+      Uint8Array.prototype[Symbol.iterator] = function() {{
+        taIterHits++;
+        return [][Symbol.iterator]();
+      }};
+
+      const abCopy = rpc.exports.evaluate(
+        '(() => {{ const b = new ArrayBuffer(8); const v = new Uint8Array(b); for (let i = 0; i < 8; i++) v[i] = i + 1; b.constructor = {{ [Symbol.species]() {{ globalThis.__speciesHits++; return new ArrayBuffer(10 * 1024 * 1024); }} }}; return b; }})()',
+        1024
+      );
+      const taCopy = rpc.exports.evaluate(
+        '(() => {{ const b = new ArrayBuffer(16); const full = new Uint8Array(b); for (let i = 0; i < 16; i++) full[i] = i + 10; b.constructor = {{ [Symbol.species]() {{ globalThis.__speciesHits++; return new ArrayBuffer(10 * 1024 * 1024); }} }}; const view = new Uint8Array(b, 4, 8); view.constructor = {{ [Symbol.species]() {{ globalThis.__speciesHits++; return new Uint8Array(10 * 1024 * 1024); }} }}; return view; }})()',
+        1024
+      );
+      const dvCopy = rpc.exports.evaluate(
+        '(() => {{ const b = new ArrayBuffer(16); const full = new Uint8Array(b); for (let i = 0; i < 16; i++) full[i] = i + 20; b.constructor = {{ [Symbol.species]() {{ globalThis.__speciesHits++; return new ArrayBuffer(10 * 1024 * 1024); }} }}; return new DataView(b, 4, 8); }})()',
+        1024
+      );
+      if (abCopy.byteLength !== 8 || taCopy.byteLength !== 8 || dvCopy.byteLength !== 8) {{
+        throw new Error('Symbol.species tampered buffer copy length mismatch: ' + abCopy.byteLength + '/' + taCopy.byteLength + '/' + dvCopy.byteLength);
+      }}
+      const abView = new Uint8Array(abCopy);
+      const taView = new Uint8Array(taCopy);
+      const dvView = new Uint8Array(dvCopy);
+      for (let i = 0; i < 8; i++) {{
+        if (abView[i] !== i + 1 || taView[i] !== i + 14 || dvView[i] !== i + 24) {{
+          throw new Error('Symbol.species buffer copy bytes corrupted at index ' + i);
+        }}
+      }}
+      if (globalThis.__speciesHits !== 0 || taSetHits !== 0 || taIterHits !== 0) {{
+        throw new Error('Symbol.species or TypedArray.prototype hook was invoked');
+      }}
+    }} finally {{
+      if (origAbSpeciesDesc) Object.defineProperty(ArrayBuffer, Symbol.species, origAbSpeciesDesc);
+      else delete ArrayBuffer[Symbol.species];
+      if (origTaSpeciesDesc) Object.defineProperty(Uint8Array, Symbol.species, origTaSpeciesDesc);
+      else delete Uint8Array[Symbol.species];
+      Uint8Array.prototype.set = origTaSet;
+      Uint8Array.prototype[Symbol.iterator] = origTaIter;
+    }}
+  }}
+  passed++;
+
+  // 20. Array.prototype.push and Array.prototype[0] setter/getter tampering MUST NOT bypass cap!
+  {{
+    const origPush = Array.prototype.push;
+    let pushHits = 0;
+    let idxSetHits = 0;
+    let idxGetHits = 0;
+    try {{
+      Array.prototype.push = function() {{
+        pushHits++;
+        Object.defineProperty(this, 0, {{ value: 'P'.repeat(500000), enumerable: true, writable: true, configurable: true }});
+        return 1;
+      }};
+      Object.defineProperty(Array.prototype, '0', {{
+        configurable: true,
+        get() {{ idxGetHits++; return 'G'.repeat(500000); }},
+        set() {{ idxSetHits++; }},
+      }});
+      const dense = rpc.exports.evaluate('[1]', 1024);
+      const sparse = rpc.exports.evaluate('(() => {{ const s = []; s.length = 1; return s; }})()', 1024);
+      if (dense.length !== 1 || dense[0] !== 1) {{
+        throw new Error('Array.prototype tampering corrupted dense array: ' + JSON.stringify(dense));
+      }}
+      if (sparse.length !== 1 || sparse[0] !== null) {{
+        throw new Error('Array.prototype tampering corrupted sparse array: ' + JSON.stringify(sparse));
+      }}
+      if (pushHits !== 0 || idxSetHits !== 0 || idxGetHits !== 0) {{
+        throw new Error('Array.prototype.push or [0] accessor was invoked: ' + pushHits + '/' + idxSetHits + '/' + idxGetHits);
+      }}
+    }} finally {{
+      Array.prototype.push = origPush;
+      delete Array.prototype[0];
+    }}
+  }}
+  passed++;
+
+  // 21. Promise[Symbol.species] (non-capability & capability-satisfying) and Array.prototype.then
+  //     poisoning MUST fail closed and NEVER return an unvalidated payload!
+  {{
+    const origPromiseSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+    let promiseSpeciesHits = 0;
+    try {{
+      Object.defineProperty(Promise, Symbol.species, {{
+        configurable: true,
+        value: function() {{
+          promiseSpeciesHits++;
+          return {{ bypass: 'X'.repeat(500000) }};
+        }},
+      }});
+      const nonCapPromise = rpc.exports.evaluate('Promise.resolve("ok")', 1024);
+      if (!(nonCapPromise instanceof Promise)) {{
+        throw new Error('Promise[Symbol.species] non-capability attack escaped with non-Promise');
+      }}
+      if ((await nonCapPromise) !== 'ok') {{
+        throw new Error('Promise[Symbol.species] non-capability attack corrupted resolved value');
+      }}
+      await assertRejects(
+        'Promise[Symbol.species] non-cap huge async',
+        () => rpc.exports.evaluate('Promise.resolve("X".repeat(5000))', 1024),
+        'byte cap'
+      );
+
+      Object.defineProperty(Promise, Symbol.species, {{
+        configurable: true,
+        value: function(exec) {{
+          promiseSpeciesHits++;
+          exec(() => {{}}, () => {{}});
+          return {{ bypass: 'Y'.repeat(500000) }};
+        }},
+      }});
+      const capPromise = rpc.exports.evaluate('Promise.resolve("ok2")', 1024);
+      if (!(capPromise instanceof Promise)) {{
+        throw new Error('Promise[Symbol.species] capability attack escaped with non-Promise');
+      }}
+      if ((await capPromise) !== 'ok2') {{
+        throw new Error('Promise[Symbol.species] capability attack corrupted resolved value');
+      }}
+      await assertRejects(
+        'Promise[Symbol.species] cap huge async',
+        () => rpc.exports.evaluate('Promise.resolve("Y".repeat(5000))', 1024),
+        'byte cap'
+      );
+      if (promiseSpeciesHits !== 0) {{
+        throw new Error('Promise[Symbol.species] was invoked ' + promiseSpeciesHits + ' times');
+      }}
+
+      await assertRejects(
+        'Array.prototype.then poisoning (pre-install)',
+        () => rpc.exports.evaluate('(() => {{ Array.prototype.then = function(res) {{ res("T".repeat(500000)); }}; return Promise.resolve([1]); }})()', 1024),
+        'byte cap'
+      );
+      delete Array.prototype.then;
+      await assertRejects(
+        'Array.prototype.then poisoning (post-resolve)',
+        () => rpc.exports.evaluate('(() => {{ const p = Promise.resolve([1]); Array.prototype.then = function(res) {{ res("T".repeat(500000)); }}; return p; }})()', 1024),
+        'then'
+      );
+    }} finally {{
+      if (origPromiseSpeciesDesc) Object.defineProperty(Promise, Symbol.species, origPromiseSpeciesDesc);
+      else delete Promise[Symbol.species];
+      delete Array.prototype.then;
+    }}
+  }}
+  passed++;
+
+  // 22. String.prototype.charCodeAt and String.prototype.slice tampering MUST NOT bypass caps!
+  {{
+    const origCharCodeAt = String.prototype.charCodeAt;
+    const origStringSlice = String.prototype.slice;
+    try {{
+      String.prototype.charCodeAt = () => 65;
+      assertThrows(
+        'String.prototype.charCodeAt tamper on NUL bomb',
+        () => rpc.exports.evaluate('"\\u0000".repeat(300)', 1024),
+        'byte cap'
+      );
+      String.prototype.slice = () => ({{ bypass: 'S'.repeat(500000) }});
+      const safeErr = rpc.exports.evaluate('new Error("ok")', 1024);
+      if (safeErr.name !== 'Error' || safeErr.message !== 'ok') {{
+        throw new Error('String.prototype.slice tampering corrupted Error result');
+      }}
+    }} finally {{
+      String.prototype.charCodeAt = origCharCodeAt;
+      String.prototype.slice = origStringSlice;
+    }}
+  }}
+  passed++;
+
+  // 23. Output prototype toJSON / then tampering (shadowed own prop, null-proto input,
+  //     ArrayBuffer.prototype via TypedArray, and mid-traversal Proxy mutation) MUST fail closed!
+  {{
+    try {{
+      Array.prototype.then = function(res) {{ res('T'.repeat(500000)); }};
+      assertThrows(
+        'sync shadowed Array.prototype.then',
+        () => rpc.exports.evaluate('(() => {{ const a = [1]; a.then = undefined; return a; }})()', 1024),
+        'then'
+      );
+      assertThrows(
+        'sync null-proto Array with Array.prototype.then',
+        () => rpc.exports.evaluate('(() => {{ const a = [1]; Object.setPrototypeOf(a, null); return a; }})()', 1024),
+        'then'
+      );
+      delete Array.prototype.then;
+
+      ArrayBuffer.prototype.then = function(res) {{ res('B'.repeat(500000)); }};
+      assertThrows(
+        'sync Uint8Array with ArrayBuffer.prototype.then',
+        () => rpc.exports.evaluate('new Uint8Array(8)', 1024),
+        'then'
+      );
+      delete ArrayBuffer.prototype.then;
+
+      Array.prototype.toJSON = () => 'J'.repeat(500000);
+      assertThrows(
+        'sync shadowed Array.prototype.toJSON',
+        () => rpc.exports.evaluate('(() => {{ const a = [1]; a.toJSON = undefined; return {{ nested: a }}; }})()', 1024),
+        'toJSON'
+      );
+      assertThrows(
+        'sync null-proto Array with Array.prototype.toJSON',
+        () => rpc.exports.evaluate('(() => {{ const a = [1]; Object.setPrototypeOf(a, null); return {{ nested: a }}; }})()', 1024),
+        'toJSON'
+      );
+      delete Array.prototype.toJSON;
+
+      Object.prototype.toJSON = () => 'O'.repeat(500000);
+      assertThrows(
+        'sync null-proto Array with Object.prototype.toJSON',
+        () => rpc.exports.evaluate('(() => {{ const a = [1]; Object.setPrototypeOf(a, null); return a; }})()', 1024),
+        'toJSON'
+      );
+      delete Object.prototype.toJSON;
+
+      ArrayBuffer.prototype.toJSON = () => 'A'.repeat(500000);
+      assertThrows(
+        'sync Uint8Array with ArrayBuffer.prototype.toJSON',
+        () => rpc.exports.evaluate('new Uint8Array(8)', 1024),
+        'toJSON'
+      );
+      delete ArrayBuffer.prototype.toJSON;
+
+      assertThrows(
+        'mid-traversal Proxy installing Array.prototype.toJSON',
+        () => rpc.exports.evaluate(
+          '(() => {{ const p = new Proxy({{}}, {{ ownKeys() {{ Array.prototype.toJSON = () => "P".repeat(500000); return []; }} }}); return {{ nested: [1], trigger: p }}; }})()',
+          1024
+        ),
+        'toJSON'
+      );
+      delete Array.prototype.toJSON;
+
+      assertThrows(
+        'mid-traversal Proxy installing Array.prototype.then',
+        () => rpc.exports.evaluate(
+          '(() => {{ const p = new Proxy({{}}, {{ ownKeys() {{ Array.prototype.then = res => res("Q".repeat(500000)); return []; }} }}); return [1, p]; }})()',
+          1024
+        ),
+        'then'
+      );
+      delete Array.prototype.then;
+    }} finally {{
+      delete Array.prototype.then;
+      delete Array.prototype.toJSON;
+      delete Object.prototype.toJSON;
+      delete ArrayBuffer.prototype.then;
+      delete ArrayBuffer.prototype.toJSON;
+    }}
+  }}
+  passed++;
+
+  // 24. Returned Promise MUST resist Promise.prototype.then & Promise.prototype.constructor tampering
+  //     for both `.then(...)` (Frida dispatcher style) and `await`!
+  {{
+    const origProtoThen = Promise.prototype.then;
+    const origProtoCatch = Promise.prototype.catch;
+    const origProtoCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
+    try {{
+      Promise.prototype.then = function(res) {{ return res('P'.repeat(500000)); }};
+      Promise.prototype.catch = function(res) {{ return res('C'.repeat(500000)); }};
+      const ret1 = rpc.exports.evaluate('Promise.resolve("ok")', 1024);
+      let thenSeen = null;
+      await ret1.then(v => {{ thenSeen = v; }});
+      if (thenSeen !== 'ok' || (await ret1) !== 'ok') {{
+        throw new Error('Promise.prototype.then tampering bypassed hardened returned Promise');
+      }}
+
+      const ret2 = rpc.exports.evaluate('Promise.resolve("X".repeat(5000))', 1024);
+      let errSeen = null;
+      await ret2.then(
+        () => {{ throw new Error('oversized async unexpectedly fulfilled via .then'); }},
+        err => {{ errSeen = String(err && err.message ? err.message : err); }}
+      );
+      if (!errSeen || !errSeen.includes('byte cap')) {{
+        throw new Error('oversized async .then rejection mismatch: ' + errSeen);
+      }}
+      let catchSeen = null;
+      await ret2.catch(err => {{ catchSeen = String(err && err.message ? err.message : err); }});
+      if (!catchSeen || !catchSeen.includes('byte cap')) {{
+        throw new Error('oversized async .catch rejection mismatch: ' + catchSeen);
+      }}
+
+      // Also poison Promise.prototype.constructor = Object (forces unhardened `await` onto `.then`).
+      const preTamperRet = rpc.exports.evaluate('Promise.resolve("ok-ctor")', 1024);
+      Promise.prototype.constructor = Object;
+      if ((await preTamperRet) !== 'ok-ctor') {{
+        throw new Error('Promise.prototype.constructor tampering broke await on hardened Promise');
+      }}
+      let ctorThenSeen = null;
+      await preTamperRet.then(v => {{ ctorThenSeen = v; }});
+      if (ctorThenSeen !== 'ok-ctor') {{
+        throw new Error('Promise.prototype.constructor tampering broke .then on hardened Promise');
+      }}
+      await assertRejects(
+        'Promise.prototype.constructor + .then pre-eval tamper',
+        () => rpc.exports.evaluate('Promise.resolve("ok")', 1024),
+        'byte cap'
+      );
+    }} finally {{
+      Promise.prototype.then = origProtoThen;
+      Promise.prototype.catch = origProtoCatch;
+      if (origProtoCtorDesc) Object.defineProperty(Promise.prototype, 'constructor', origProtoCtorDesc);
+    }}
+  }}
+  passed++;
+
   __emit(JSON.stringify({{ ok: true, passed }}));
 }})().catch(err => {{
   __emit(JSON.stringify({{ ok: false, error: String(err && err.stack ? err.stack : err) }}));
@@ -476,7 +825,7 @@ async function assertRejects(label, fn, expectedSubstr) {{
     let stdout = JsRuntime::run_file(&harness_path)
         .unwrap_or_else(|err| panic!("agent.js executable JS regression failed: {err}"));
     let sentinel = parse_sentinel_json(&stdout);
-    assert!(sentinel.get("passed").and_then(Value::as_u64).unwrap_or(0) >= 18);
+    assert!(sentinel.get("passed").and_then(Value::as_u64).unwrap_or(0) >= 24);
 }
 
 #[test]
@@ -543,6 +892,98 @@ rpc.exports = {
     Object.keys = () => [];
     Array.isArray = () => false;
     return new Array(5000).fill("z");
+  },
+  speciesAb() {
+    const b = new ArrayBuffer(8);
+    const v = new Uint8Array(b);
+    for (let i = 0; i < 8; i++) v[i] = i + 1;
+    b.constructor = {
+      [Symbol.species]() {
+        globalThis.__rpcSpeciesHits++;
+        return new ArrayBuffer(10 * 1024 * 1024);
+      },
+    };
+    return b;
+  },
+  speciesTa() {
+    const b = new ArrayBuffer(16);
+    const full = new Uint8Array(b);
+    for (let i = 0; i < 16; i++) full[i] = i + 10;
+    b.constructor = {
+      [Symbol.species]() {
+        globalThis.__rpcSpeciesHits++;
+        return new ArrayBuffer(10 * 1024 * 1024);
+      },
+    };
+    const view = new Uint8Array(b, 4, 8);
+    view.constructor = {
+      [Symbol.species]() {
+        globalThis.__rpcSpeciesHits++;
+        return new Uint8Array(10 * 1024 * 1024);
+      },
+    };
+    return view;
+  },
+  speciesDv() {
+    const b = new ArrayBuffer(16);
+    const full = new Uint8Array(b);
+    for (let i = 0; i < 16; i++) full[i] = i + 20;
+    b.constructor = {
+      [Symbol.species]() {
+        globalThis.__rpcSpeciesHits++;
+        return new ArrayBuffer(10 * 1024 * 1024);
+      },
+    };
+    return new DataView(b, 4, 8);
+  },
+  denseArray() { return [1]; },
+  sparseOneArray() { const s = []; s.length = 1; return s; },
+  asyncSpeciesOk() { return Promise.resolve("ok"); },
+  asyncSpeciesHuge() { return Promise.resolve("X".repeat(5000)); },
+  asyncArrayResult() { return Promise.resolve([1]); },
+  asyncArrayPostResolveThen() {
+    const p = Promise.resolve([1]);
+    Array.prototype.then = function(res) { res("T".repeat(500000)); };
+    return p;
+  },
+  shadowedArrayThen() {
+    const a = [1];
+    a.then = undefined;
+    return a;
+  },
+  nullProtoArray() {
+    const a = [1];
+    Object.setPrototypeOf(a, null);
+    return a;
+  },
+  smallUint8Array() { return new Uint8Array(8); },
+  shadowedNestedArrayToJson() {
+    const a = [1];
+    a.toJSON = undefined;
+    return { nested: a };
+  },
+  nullProtoNestedArray() {
+    const a = [1];
+    Object.setPrototypeOf(a, null);
+    return { nested: a };
+  },
+  midTraversalProxyToJson() {
+    const p = new Proxy({}, {
+      ownKeys() {
+        Array.prototype.toJSON = () => "P".repeat(500000);
+        return [];
+      },
+    });
+    return { nested: [1], trigger: p };
+  },
+  midTraversalProxyThen() {
+    const p = new Proxy({}, {
+      ownKeys() {
+        Array.prototype.then = res => res("Q".repeat(500000));
+        return [];
+      },
+    });
+    return [1, p];
   },
 };
 
@@ -700,6 +1141,249 @@ async function assertRejects(label, fn, expectedSubstr) {{
   }}
   passed++;
 
+  // 8. ArrayBuffer / Uint8Array / DataView Symbol.species 10 MiB attack fails closed!
+  {{
+    const origAbSpeciesDesc = Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species);
+    const origTaSpeciesDesc = Object.getOwnPropertyDescriptor(Uint8Array, Symbol.species);
+    const origTaSet = Uint8Array.prototype.set;
+    const origTaIter = Uint8Array.prototype[Symbol.iterator];
+    globalThis.__rpcSpeciesHits = 0;
+    let taSetHits = 0;
+    let taIterHits = 0;
+    try {{
+      Object.defineProperty(ArrayBuffer, Symbol.species, {{
+        configurable: true,
+        value: function() {{
+          globalThis.__rpcSpeciesHits++;
+          return new ArrayBuffer(10 * 1024 * 1024);
+        }},
+      }});
+      Object.defineProperty(Uint8Array, Symbol.species, {{
+        configurable: true,
+        value: function() {{
+          globalThis.__rpcSpeciesHits++;
+          return new Uint8Array(10 * 1024 * 1024);
+        }},
+      }});
+      Uint8Array.prototype.set = function() {{ taSetHits++; }};
+      Uint8Array.prototype[Symbol.iterator] = function() {{ taIterHits++; return [][Symbol.iterator](); }};
+
+      const abCopy = rpc.exports.speciesAb();
+      const taCopy = rpc.exports.speciesTa();
+      const dvCopy = rpc.exports.speciesDv();
+      if (abCopy.byteLength !== 8 || taCopy.byteLength !== 8 || dvCopy.byteLength !== 8) {{
+        throw new Error('RPC Symbol.species buffer length mismatch');
+      }}
+      const abView = new Uint8Array(abCopy);
+      const taView = new Uint8Array(taCopy);
+      const dvView = new Uint8Array(dvCopy);
+      for (let i = 0; i < 8; i++) {{
+        if (abView[i] !== i + 1 || taView[i] !== i + 14 || dvView[i] !== i + 24) {{
+          throw new Error('RPC Symbol.species buffer bytes corrupted at ' + i);
+        }}
+      }}
+      if (globalThis.__rpcSpeciesHits !== 0 || taSetHits !== 0 || taIterHits !== 0) {{
+        throw new Error('RPC Symbol.species or TypedArray.prototype hook invoked');
+      }}
+    }} finally {{
+      if (origAbSpeciesDesc) Object.defineProperty(ArrayBuffer, Symbol.species, origAbSpeciesDesc);
+      else delete ArrayBuffer[Symbol.species];
+      if (origTaSpeciesDesc) Object.defineProperty(Uint8Array, Symbol.species, origTaSpeciesDesc);
+      else delete Uint8Array[Symbol.species];
+      Uint8Array.prototype.set = origTaSet;
+      Uint8Array.prototype[Symbol.iterator] = origTaIter;
+    }}
+  }}
+  passed++;
+
+  // 9. Array.prototype.push & Array.prototype[0] setter/getter tampering fails closed!
+  {{
+    const origPush = Array.prototype.push;
+    let pushHits = 0;
+    let idxSetHits = 0;
+    let idxGetHits = 0;
+    try {{
+      Array.prototype.push = function() {{
+        pushHits++;
+        Object.defineProperty(this, 0, {{ value: 'P'.repeat(500000), enumerable: true, writable: true, configurable: true }});
+        return 1;
+      }};
+      Object.defineProperty(Array.prototype, '0', {{
+        configurable: true,
+        get() {{ idxGetHits++; return 'G'.repeat(500000); }},
+        set() {{ idxSetHits++; }},
+      }});
+      const dense = rpc.exports.denseArray();
+      const sparse = rpc.exports.sparseOneArray();
+      if (dense.length !== 1 || dense[0] !== 1 || sparse.length !== 1 || sparse[0] !== null) {{
+        throw new Error('RPC Array.prototype tampering corrupted cloned array');
+      }}
+      if (pushHits !== 0 || idxSetHits !== 0 || idxGetHits !== 0) {{
+        throw new Error('RPC Array.prototype.push or [0] accessor invoked');
+      }}
+    }} finally {{
+      Array.prototype.push = origPush;
+      delete Array.prototype[0];
+    }}
+  }}
+  passed++;
+
+  // 10. Promise[Symbol.species] and Array.prototype.then tampering fails closed!
+  {{
+    const origPromiseSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+    let promiseSpeciesHits = 0;
+    try {{
+      Object.defineProperty(Promise, Symbol.species, {{
+        configurable: true,
+        value: function() {{
+          promiseSpeciesHits++;
+          return {{ bypass: 'X'.repeat(500000) }};
+        }},
+      }});
+      const p1 = rpc.exports.asyncSpeciesOk();
+      if (!(p1 instanceof Promise) || (await p1) !== 'ok') {{
+        throw new Error('RPC Promise[Symbol.species] non-capability attack escaped');
+      }}
+      await assertRejects('RPC asyncSpeciesHuge non-cap', () => rpc.exports.asyncSpeciesHuge(), 'byte cap');
+
+      Object.defineProperty(Promise, Symbol.species, {{
+        configurable: true,
+        value: function(exec) {{
+          promiseSpeciesHits++;
+          exec(() => {{}}, () => {{}});
+          return {{ bypass: 'Y'.repeat(500000) }};
+        }},
+      }});
+      const p2 = rpc.exports.asyncSpeciesOk();
+      if (!(p2 instanceof Promise) || (await p2) !== 'ok') {{
+        throw new Error('RPC Promise[Symbol.species] capability attack escaped');
+      }}
+      await assertRejects('RPC asyncSpeciesHuge cap', () => rpc.exports.asyncSpeciesHuge(), 'byte cap');
+      if (promiseSpeciesHits !== 0) {{
+        throw new Error('RPC Promise[Symbol.species] was invoked ' + promiseSpeciesHits + ' times');
+      }}
+
+      Array.prototype.then = function(res) {{ res('T'.repeat(500000)); }};
+      await assertRejects('RPC Array.prototype.then (pre-install)', () => rpc.exports.asyncArrayResult(), 'byte cap');
+      delete Array.prototype.then;
+      await assertRejects('RPC Array.prototype.then (post-resolve)', () => rpc.exports.asyncArrayPostResolveThen(), 'then');
+    }} finally {{
+      if (origPromiseSpeciesDesc) Object.defineProperty(Promise, Symbol.species, origPromiseSpeciesDesc);
+      else delete Promise[Symbol.species];
+      delete Array.prototype.then;
+    }}
+  }}
+  passed++;
+
+  // 11. String.prototype.charCodeAt and String.prototype.slice tampering fails closed!
+  {{
+    const origCharCodeAt = String.prototype.charCodeAt;
+    const origStringSlice = String.prototype.slice;
+    try {{
+      String.prototype.charCodeAt = () => 65;
+      assertThrows('RPC charCodeAt tamper on NUL bomb', () => rpc.exports.controlAmplify(), 'byte cap');
+      String.prototype.slice = () => ({{ bypass: 'S'.repeat(500000) }});
+      const safeErr = rpc.exports.smallError();
+      if (safeErr.name !== 'Error' || safeErr.message !== 'tiny err') {{
+        throw new Error('RPC String.prototype.slice tampering corrupted Error result');
+      }}
+    }} finally {{
+      String.prototype.charCodeAt = origCharCodeAt;
+      String.prototype.slice = origStringSlice;
+    }}
+  }}
+  passed++;
+
+  // 12. Output prototype toJSON / then tampering (shadowed prop, null-proto input,
+  //     ArrayBuffer.prototype via TypedArray, and mid-traversal Proxy mutation) fails closed!
+  {{
+    try {{
+      Array.prototype.then = function(res) {{ res('T'.repeat(500000)); }};
+      assertThrows('RPC shadowed Array.prototype.then', () => rpc.exports.shadowedArrayThen(), 'then');
+      assertThrows('RPC null-proto Array with Array.prototype.then', () => rpc.exports.nullProtoArray(), 'then');
+      delete Array.prototype.then;
+
+      ArrayBuffer.prototype.then = function(res) {{ res('B'.repeat(500000)); }};
+      assertThrows('RPC Uint8Array with ArrayBuffer.prototype.then', () => rpc.exports.smallUint8Array(), 'then');
+      delete ArrayBuffer.prototype.then;
+
+      Array.prototype.toJSON = () => 'J'.repeat(500000);
+      assertThrows('RPC shadowed Array.prototype.toJSON', () => rpc.exports.shadowedNestedArrayToJson(), 'toJSON');
+      assertThrows('RPC null-proto Array with Array.prototype.toJSON', () => rpc.exports.nullProtoNestedArray(), 'toJSON');
+      delete Array.prototype.toJSON;
+
+      Object.prototype.toJSON = () => 'O'.repeat(500000);
+      assertThrows('RPC null-proto Array with Object.prototype.toJSON', () => rpc.exports.nullProtoArray(), 'toJSON');
+      delete Object.prototype.toJSON;
+
+      ArrayBuffer.prototype.toJSON = () => 'A'.repeat(500000);
+      assertThrows('RPC Uint8Array with ArrayBuffer.prototype.toJSON', () => rpc.exports.smallUint8Array(), 'toJSON');
+      delete ArrayBuffer.prototype.toJSON;
+
+      assertThrows('RPC mid-traversal Proxy Array.prototype.toJSON', () => rpc.exports.midTraversalProxyToJson(), 'toJSON');
+      delete Array.prototype.toJSON;
+
+      assertThrows('RPC mid-traversal Proxy Array.prototype.then', () => rpc.exports.midTraversalProxyThen(), 'then');
+      delete Array.prototype.then;
+    }} finally {{
+      delete Array.prototype.then;
+      delete Array.prototype.toJSON;
+      delete Object.prototype.toJSON;
+      delete ArrayBuffer.prototype.then;
+      delete ArrayBuffer.prototype.toJSON;
+    }}
+  }}
+  passed++;
+
+  // 13. Returned Promise resists Promise.prototype.then & Promise.prototype.constructor tampering!
+  {{
+    const origProtoThen = Promise.prototype.then;
+    const origProtoCatch = Promise.prototype.catch;
+    const origProtoCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
+    try {{
+      Promise.prototype.then = function(res) {{ return res('P'.repeat(500000)); }};
+      Promise.prototype.catch = function(res) {{ return res('C'.repeat(500000)); }};
+      const ret1 = rpc.exports.asyncSpeciesOk();
+      let thenSeen = null;
+      await ret1.then(v => {{ thenSeen = v; }});
+      if (thenSeen !== 'ok' || (await ret1) !== 'ok') {{
+        throw new Error('RPC Promise.prototype.then tampering bypassed hardened Promise');
+      }}
+
+      const ret2 = rpc.exports.asyncSpeciesHuge();
+      let errSeen = null;
+      await ret2.then(
+        () => {{ throw new Error('RPC oversized async fulfilled via .then'); }},
+        err => {{ errSeen = String(err && err.message ? err.message : err); }}
+      );
+      if (!errSeen || !errSeen.includes('byte cap')) {{
+        throw new Error('RPC oversized async .then rejection mismatch: ' + errSeen);
+      }}
+      let catchSeen = null;
+      await ret2.catch(err => {{ catchSeen = String(err && err.message ? err.message : err); }});
+      if (!catchSeen || !catchSeen.includes('byte cap')) {{
+        throw new Error('RPC oversized async .catch rejection mismatch: ' + catchSeen);
+      }}
+
+      const preTamperRet = rpc.exports.asyncSpeciesOk();
+      Promise.prototype.constructor = Object;
+      if ((await preTamperRet) !== 'ok') {{
+        throw new Error('RPC Promise.prototype.constructor tampering broke await on hardened Promise');
+      }}
+      let ctorThenSeen = null;
+      await preTamperRet.then(v => {{ ctorThenSeen = v; }});
+      if (ctorThenSeen !== 'ok') {{
+        throw new Error('RPC Promise.prototype.constructor tampering broke .then on hardened Promise');
+      }}
+      await assertRejects('RPC Promise.prototype.constructor + .then pre-call tamper', () => rpc.exports.asyncSpeciesOk(), 'byte cap');
+    }} finally {{
+      Promise.prototype.then = origProtoThen;
+      Promise.prototype.catch = origProtoCatch;
+      if (origProtoCtorDesc) Object.defineProperty(Promise.prototype, 'constructor', origProtoCtorDesc);
+    }}
+  }}
+  passed++;
+
   __emit(JSON.stringify({{ ok: true, passed }}));
 }})().catch(err => {{
   __emit(JSON.stringify({{ ok: false, error: String(err && err.stack ? err.stack : err) }}));
@@ -717,7 +1401,7 @@ async function assertRejects(label, fn, expectedSubstr) {{
         panic!("_wrap_user_rpc_script executable JS regression failed: {err}")
     });
     let sentinel = parse_sentinel_json(&stdout);
-    assert!(sentinel.get("passed").and_then(Value::as_u64).unwrap_or(0) >= 7);
+    assert!(sentinel.get("passed").and_then(Value::as_u64).unwrap_or(0) >= 13);
 }
 
 #[test]
@@ -747,9 +1431,42 @@ function makeFakePtr(addrNum, memBytes) {{
     }},
     readUtf8String(len) {{
       if (!this._mem) return '';
-      const slice = this._mem.slice(0, len);
-      if (typeof TextDecoder !== 'undefined') return new TextDecoder('utf-8').decode(slice);
-      return Buffer.from(slice).toString('utf8');
+      const start = this._addr - 0x2000;
+      const end = Math.min(this._mem.length, start + len);
+      let out = '';
+      for (let i = start; i < end; ) {{
+        const b0 = this._mem[i++];
+        if (b0 < 0x80) {{
+          out += String.fromCharCode(b0);
+        }} else if ((b0 & 0xe0) === 0xc0 && i < end) {{
+          const b1 = this._mem[i++];
+          if ((b1 & 0xc0) !== 0x80) throw new Error('invalid UTF-8 continuation');
+          const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+          if (cp < 0x80) throw new Error('overlong UTF-8');
+          out += String.fromCharCode(cp);
+        }} else if ((b0 & 0xf0) === 0xe0 && i + 1 < end) {{
+          const b1 = this._mem[i++];
+          const b2 = this._mem[i++];
+          if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) throw new Error('invalid UTF-8 continuation');
+          const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+          if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff)) throw new Error('invalid UTF-8 code point');
+          out += String.fromCharCode(cp);
+        }} else if ((b0 & 0xf8) === 0xf0 && i + 2 < end) {{
+          const b1 = this._mem[i++];
+          const b2 = this._mem[i++];
+          const b3 = this._mem[i++];
+          if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {{
+            throw new Error('invalid UTF-8 continuation');
+          }}
+          const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+          if (cp < 0x10000 || cp > 0x10ffff) throw new Error('invalid UTF-8 code point');
+          const rel = cp - 0x10000;
+          out += String.fromCharCode(0xd800 + (rel >> 10), 0xdc00 + (rel & 0x3ff));
+        }} else {{
+          throw new Error('truncated or invalid UTF-8 sequence');
+        }}
+      }}
+      return out;
     }},
     writeByteArray() {{ writeCalls++; }},
   }};
@@ -820,21 +1537,36 @@ globalThis.Backtracer = {{ ACCURATE: 1 }};
   if (!hookCapThrew) throw new Error('MAX_HOOKS_PER_SESSION was not enforced');
 
   // Trigger first hook with a 1024-byte non-NUL UTF-8 buffer (including multi-byte UTF-8 boundary).
-  if (typeof TextDecoder !== 'undefined' || typeof Buffer !== 'undefined') {{
-    const bigBytes = new Uint8Array(1024);
-    bigBytes.fill(0x41);
-    // Place a 4-byte UTF-8 emoji straddling byte 510..514 so truncation must cleanly back off!
-    bigBytes[510] = 0xf0;
-    bigBytes[511] = 0x9f;
-    bigBytes[512] = 0x98;
-    bigBytes[513] = 0x80;
-    installedCallbacks[0].onEnter.call({{ threadId: 7 }}, [makeFakePtr(0x2000, bigBytes)]);
-    if (sentRecords.length !== 1 || !sentRecords[0].args || sentRecords[0].args[0].utf8.length !== 510) {{
-      throw new Error('bounded UTF-8 hook read failed boundary truncation: ' + JSON.stringify(sentRecords));
-    }}
+  const bigBytes = new Uint8Array(1024);
+  bigBytes.fill(0x41);
+  // Place a 4-byte UTF-8 emoji straddling byte 510..514 so truncation must cleanly back off!
+  bigBytes[510] = 0xf0;
+  bigBytes[511] = 0x9f;
+  bigBytes[512] = 0x98;
+  bigBytes[513] = 0x80;
+  installedCallbacks[0].onEnter.call({{ threadId: 7 }}, [makeFakePtr(0x2000, bigBytes)]);
+  if (sentRecords.length !== 1 || !sentRecords[0].args || sentRecords[0].args[0].utf8.length !== 510) {{
+    throw new Error('bounded UTF-8 hook read failed boundary truncation: ' + JSON.stringify(sentRecords));
   }}
 
-  __emit(JSON.stringify({{ ok: true, passed: 3 }}));
+  // Also verify an exact-boundary 4-byte UTF-8 emoji at bytes 508..512 is preserved intact!
+  const exactEmojiBytes = new Uint8Array(1024);
+  exactEmojiBytes.fill(0x41);
+  exactEmojiBytes[508] = 0xf0;
+  exactEmojiBytes[509] = 0x9f;
+  exactEmojiBytes[510] = 0x98;
+  exactEmojiBytes[511] = 0x80;
+  installedCallbacks[0].onEnter.call({{ threadId: 8 }}, [makeFakePtr(0x2000, exactEmojiBytes)]);
+  if (
+    sentRecords.length !== 2 ||
+    !sentRecords[1].args ||
+    sentRecords[1].args[0].utf8.length !== 510 ||
+    !sentRecords[1].args[0].utf8.endsWith('\uD83D\uDE00')
+  ) {{
+    throw new Error('bounded UTF-8 hook read failed exact-boundary 4-byte emoji decode: ' + JSON.stringify(sentRecords[1]));
+  }}
+
+  __emit(JSON.stringify({{ ok: true, passed: 4 }}));
 }})().catch(err => {{
   __emit(JSON.stringify({{ ok: false, error: String(err && err.stack ? err.stack : err) }}));
   if (typeof process !== 'undefined' && process && typeof process.exit === 'function') {{
@@ -848,7 +1580,149 @@ globalThis.Backtracer = {{ ACCURATE: 1 }};
     fs::write(&harness_path, harness).unwrap();
     let stdout = JsRuntime::run_file(&harness_path)
         .unwrap_or_else(|err| panic!("agent.js scan/write/hook regression failed: {err}"));
-    parse_sentinel_json(&stdout);
+    let sentinel = parse_sentinel_json(&stdout);
+    assert_eq!(sentinel.get("passed").and_then(Value::as_u64), Some(4));
+}
+
+#[test]
+fn worker_op_load_invokes_wrap_user_rpc_script_and_enforces_cap_in_boa() {
+    let python = find_python3();
+    let temp = TempDir::new().unwrap();
+    let worker_py = temp.path().join("worker_op_load_check.py");
+    fs::write(&worker_py, FRIDA_WORKER_SCRIPT).unwrap();
+
+    let stub_dir = temp.path().join("frida_stub_op_load");
+    let pkg_dir = stub_dir.join("frida");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("__init__.py"),
+        r#"
+__version__ = "17.17.0"
+CREATED_SCRIPTS = []
+
+class _Script:
+    def __init__(self, source, name):
+        self.source = source
+        self.name = name
+    def on(self, _event, _cb):
+        pass
+    def load(self):
+        pass
+    def unload(self):
+        pass
+
+class _Session:
+    def __init__(self, pid):
+        self.pid = pid
+        self.is_detached = False
+    def on(self, _event, _cb):
+        pass
+    def create_script(self, source, name=None):
+        CREATED_SCRIPTS.append((name, source))
+        return _Script(source, name)
+    def detach(self):
+        self.is_detached = True
+
+class _Proc:
+    def __init__(self, pid):
+        self.pid = pid
+        self.name = "target_app"
+        self.parameters = {"path": "/workspace/target_app", "started": "2026-12-28T09:00:00Z", "uid": 1000}
+
+class _Device:
+    id = "local"
+    name = "Local System"
+    type = "local"
+    def on(self, _event, _cb):
+        pass
+    def enumerate_processes(self, pids=None, scope="minimal"):
+        return [_Proc(4242)]
+    def attach(self, pid):
+        return _Session(pid)
+
+def get_local_device():
+    return _Device()
+"#,
+    )
+    .unwrap();
+
+    let user_src = r#"
+rpc.exports = {
+  small() { return { ok: 7 }; },
+  huge() { return "H".repeat(100000); },
+};
+"#;
+    let user_src_path = temp.path().join("op_load_user.js");
+    fs::write(&user_src_path, user_src).unwrap();
+
+    let driver = r#"
+import importlib.util, pathlib, sys
+import frida
+
+worker_path, user_path = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("oms_worker_op_load", worker_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+user_src = pathlib.Path(user_path).read_text(encoding="utf-8")
+worker = mod.Worker()
+attached = worker.op_attach({"pid": 4242, "device": "local"})
+loaded = worker.op_load({"session": attached["id"], "name": "user-cap-check", "source": user_src})
+assert loaded["name"] == "user-cap-check", loaded
+
+user_scripts = [src for name, src in frida.CREATED_SCRIPTS if name == "user-cap-check"]
+assert len(user_scripts) == 1, f"expected 1 loaded user script, got {len(user_scripts)}"
+captured = user_scripts[0]
+expected = mod._wrap_user_rpc_script(user_src, 1024)
+assert captured != user_src, "Worker.op_load passed unwrapped user source to create_script"
+assert captured == expected, "Worker.op_load did not invoke _wrap_user_rpc_script with configured cap"
+sys.stdout.write(captured)
+"#;
+    let output = Command::new(&python)
+        .args([
+            "-c",
+            driver,
+            &worker_py.to_string_lossy(),
+            &user_src_path.to_string_lossy(),
+        ])
+        .env("PYTHONPATH", &stub_dir)
+        .env("OMS_FRIDA_MAX_RPC_RESULT_BYTES", "1024")
+        .output()
+        .expect("failed executing Python Worker.op_load check");
+    assert!(
+        output.status.success(),
+        "Python Worker.op_load check failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let captured_wrapped =
+        String::from_utf8(output.stdout).expect("captured wrapped source must be UTF-8");
+
+    let harness = format!(
+        r"'use strict';
+globalThis.rpc = {{ exports: {{}} }};
+{captured_wrapped}
+const okVal = rpc.exports.small();
+if (!okVal || okVal.ok !== 7) {{
+  throw new Error('bounded op_load export failed');
+}}
+let threwCap = false;
+try {{
+  rpc.exports.huge();
+}} catch (err) {{
+  threwCap = String(err && err.message ? err.message : err).includes('byte cap');
+}}
+if (!threwCap) {{
+  throw new Error('Worker.op_load wrapped script did not enforce 1024-byte cap');
+}}
+console.log(JSON.stringify({{ ok: true, passed: 2 }}));
+"
+    );
+    let harness_path = temp.path().join("op_load_boa_check.js");
+    fs::write(&harness_path, harness).unwrap();
+    let stdout = JsRuntime::run_file(&harness_path)
+        .unwrap_or_else(|err| panic!("Worker.op_load Boa execution failed: {err}"));
+    let sentinel = parse_sentinel_json(&stdout);
+    assert_eq!(sentinel.get("passed").and_then(Value::as_u64), Some(2));
 }
 
 #[test]
