@@ -1,9 +1,10 @@
 //! Confined stdio JSON-RPC worker transport (`ConfinedStdioWorkerTransport`) built on
 //! [`oms_confinement::spawn_confined_with_stdio`] / [`oms_confinement::spawn_clean_env`].
 //!
-//! Manages a private worker script directory, clean environment, bounded NDJSON framing,
-//! asynchronous event ring buffer, per-request RPC deadlines, cooperative cancellation, and
-//! deterministic process-tree termination on timeout, shutdown, or `Drop`.
+//! Manages a private worker script directory, clean environment, pre-allocation bounded NDJSON
+//! framing (both inbound and outbound), handshake protocol/version verification, monotonic worker
+//! generation tracking, asynchronous event ring buffer, per-request RPC deadlines, cooperative
+//! cancellation, and deterministic process-tree termination on timeout, shutdown, or `Drop`.
 
 use std::{
     collections::BTreeMap,
@@ -30,15 +31,18 @@ use tokio::{
 
 use crate::{
     error::FridaError,
-    policy::FridaExecutionMode,
+    policy::{FridaExecutionMode, FridaToolConfig},
     supervisor::{
         FridaWorkerTransport,
         protocol::{
             BoundedEventRing, WorkerInboundFrame, WorkerRequestFrame, parse_worker_frame,
-            read_bounded_ndjson_line,
+            read_bounded_ndjson_line, validate_worker_ready_info,
         },
     },
-    types::{FridaWorkerLiveState, WorkerReadyInfo},
+    types::{
+        DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_SCAN_BYTES, DEFAULT_MAX_SCRIPT_SOURCE_BYTES,
+        DEFAULT_MAX_WRITE_BYTES, FridaWorkerLiveState, WorkerReadyInfo,
+    },
     worker_script::FRIDA_WORKER_SCRIPT,
 };
 
@@ -49,6 +53,7 @@ const WORKER_STDIO: StdioConfig = StdioConfig::Custom {
 };
 
 static WORKER_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+static WORKER_GENERATION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
 type PendingMap = BTreeMap<String, oneshot::Sender<Result<serde_json::Value, FridaError>>>;
@@ -70,6 +75,8 @@ impl SupervisedProcess {
 }
 
 struct WorkerConnection {
+    generation: u64,
+    max_frame_bytes: usize,
     writer: AsyncMutex<BoxAsyncWrite>,
     pending: Arc<Mutex<PendingMap>>,
     events: Arc<Mutex<BoundedEventRing>>,
@@ -101,7 +108,7 @@ impl WorkerConnection {
         let seq = self.request_counter.fetch_add(1, Ordering::Relaxed);
         let req_id = format!("req-{seq}");
         let frame = WorkerRequestFrame::new(req_id.clone(), op, params)?;
-        let encoded = frame.encode_ndjson_line()?;
+        let encoded = frame.encode_ndjson_line_bounded(self.max_frame_bytes)?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         {
@@ -177,6 +184,7 @@ impl WorkerConnection {
         let events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
         FridaWorkerLiveState {
             running: self.is_alive(),
+            generation: self.generation,
             frida_version: Some(self.ready.frida_version.clone()),
             python: Some(self.ready.executable.clone()),
             events_seen: events.events_seen(),
@@ -206,6 +214,89 @@ pub struct StdioWorkerConfig {
     pub max_buffered_messages: usize,
     pub max_buffered_event_bytes: usize,
     pub allow_network: bool,
+    pub allow_unix_sockets: bool,
+    pub allowed_remote_device: Option<String>,
+    pub max_read_bytes: usize,
+    pub max_scan_bytes: usize,
+    pub max_write_bytes: usize,
+    pub max_script_source_bytes: usize,
+}
+
+impl StdioWorkerConfig {
+    /// Construct a network-disabled (`allow_network = false`) local/USB worker configuration
+    /// derived from `config`.
+    pub fn for_local(config: &FridaToolConfig) -> Self {
+        Self {
+            workspace_dir: config.workspace_dir.clone(),
+            python_executable: config.python_executable.clone(),
+            execution_mode: config.execution_mode,
+            authorization_domain_id: format!("{}:local", config.authorization_domain_id),
+            allowed_env: config.allowed_env.clone(),
+            max_frame_bytes: config.max_worker_frame_bytes,
+            max_buffered_messages: config.max_buffered_messages,
+            max_buffered_event_bytes: config.max_buffered_event_bytes,
+            allow_network: false,
+            allow_unix_sockets: false,
+            allowed_remote_device: None,
+            max_read_bytes: config.max_read_bytes,
+            max_scan_bytes: config.max_scan_bytes,
+            max_write_bytes: config.max_write_bytes,
+            max_script_source_bytes: config.max_script_source_bytes,
+        }
+    }
+
+    /// Construct a remote-capable worker configuration that PRESERVES `config.execution_mode`
+    /// (`OsConfined` stays OS-confined via Landlock/seccomp with `allow_network = true`,
+    /// `allow_unix_sockets = false`, distinct `authorization_domain_id`, and worker-side remote
+    /// device pinning).
+    pub fn for_remote(config: &FridaToolConfig, remote_device_key: &str) -> Self {
+        Self {
+            workspace_dir: config.workspace_dir.clone(),
+            python_executable: config.python_executable.clone(),
+            execution_mode: config.execution_mode,
+            authorization_domain_id: format!(
+                "{}:remote:{remote_device_key}",
+                config.authorization_domain_id
+            ),
+            allowed_env: config.allowed_env.clone(),
+            max_frame_bytes: config.max_worker_frame_bytes,
+            max_buffered_messages: config.max_buffered_messages,
+            max_buffered_event_bytes: config.max_buffered_event_bytes,
+            allow_network: true,
+            allow_unix_sockets: false,
+            allowed_remote_device: Some(remote_device_key.to_owned()),
+            max_read_bytes: config.max_read_bytes,
+            max_scan_bytes: config.max_scan_bytes,
+            max_write_bytes: config.max_write_bytes,
+            max_script_source_bytes: config.max_script_source_bytes,
+        }
+    }
+
+    /// Minimal constructor with safe defaults for tests and custom setups.
+    pub fn minimal(
+        workspace_dir: PathBuf,
+        authorization_domain_id: impl Into<String>,
+        allowed_env: Vec<(String, String)>,
+        max_frame_bytes: usize,
+    ) -> Self {
+        Self {
+            workspace_dir,
+            python_executable: None,
+            execution_mode: FridaExecutionMode::OsConfined,
+            authorization_domain_id: authorization_domain_id.into(),
+            allowed_env,
+            max_frame_bytes,
+            max_buffered_messages: 64,
+            max_buffered_event_bytes: 64 * 1024,
+            allow_network: false,
+            allow_unix_sockets: false,
+            allowed_remote_device: None,
+            max_read_bytes: DEFAULT_MAX_READ_BYTES,
+            max_scan_bytes: DEFAULT_MAX_SCAN_BYTES,
+            max_write_bytes: DEFAULT_MAX_WRITE_BYTES,
+            max_script_source_bytes: DEFAULT_MAX_SCRIPT_SOURCE_BYTES,
+        }
+    }
 }
 
 /// Real stdio NDJSON transport that spawns and supervises the confined Python Frida worker.
@@ -225,6 +316,11 @@ impl ConfinedStdioWorkerTransport {
         }
     }
 
+    /// Borrow this transport's [`StdioWorkerConfig`].
+    pub fn config(&self) -> &StdioWorkerConfig {
+        &self.config
+    }
+
     /// Construct a transport already connected to arbitrary async byte streams (for deterministic
     /// NDJSON protocol, framing-limit, and deadline tests using `tokio::io::duplex`).
     pub async fn from_connected_streams<W, R>(
@@ -238,11 +334,13 @@ impl ConfinedStdioWorkerTransport {
         W: AsyncWrite + Unpin + Send + 'static,
         R: AsyncRead + Unpin + Send + 'static,
     {
+        let generation = WORKER_GENERATION_COUNTER.fetch_add(1, Ordering::Relaxed);
         let last_live = Arc::new(Mutex::new(FridaWorkerLiveState::default()));
         let conn = connect_over_streams(
             Box::new(writer),
             reader,
             StreamConnectContext {
+                generation,
                 process: SupervisedProcess::ConnectedOnly,
                 worker_dir: None,
                 config: &config,
@@ -268,10 +366,17 @@ impl ConfinedStdioWorkerTransport {
     ) -> Result<Arc<WorkerConnection>, FridaError> {
         let python = resolve_worker_python(self.config.python_executable.as_deref())?;
         let (worker_dir, worker_script_path) = materialize_private_worker_script()?;
+        let generation = WORKER_GENERATION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let effective_env = effective_worker_env(&self.config, Some(generation));
 
         let spawn_result = match self.config.execution_mode {
             FridaExecutionMode::OsConfined => {
-                let policy = build_worker_confinement_policy(&python, &worker_dir, &self.config)?;
+                let policy = build_worker_confinement_policy_with_generation(
+                    &python,
+                    &worker_dir,
+                    &self.config,
+                    Some(generation),
+                )?;
                 let mut child = spawn_confined_with_stdio(
                     &policy,
                     ["-u", "--", &worker_script_path.to_string_lossy()],
@@ -299,7 +404,7 @@ impl ConfinedStdioWorkerTransport {
                     &python,
                     ["-u", "--", &worker_script_path.to_string_lossy()],
                     working_dir,
-                    &self.config.allowed_env,
+                    &effective_env,
                     WORKER_STDIO,
                 )
                 .map_err(|error| {
@@ -334,6 +439,7 @@ impl ConfinedStdioWorkerTransport {
             writer,
             stdout,
             StreamConnectContext {
+                generation,
                 process,
                 worker_dir: Some(worker_dir),
                 config: &self.config,
@@ -396,7 +502,8 @@ impl FridaWorkerTransport for ConfinedStdioWorkerTransport {
             .unwrap_or_else(PoisonError::into_inner) = conn.live_state();
 
         // Retire ONLY this connection instance (`Arc::ptr_eq`) on timeout, cancellation, or
-        // transport failure so a concurrently respawned worker is never torn down by an old call.
+        // transport/frame failure so a concurrently respawned worker is never torn down by an old
+        // call, and pending suspended spawns inside the worker are cleaned up on shutdown.
         if matches!(
             result,
             Err(FridaError::TimedOut(_)
@@ -452,6 +559,7 @@ impl FridaWorkerTransport for ConfinedStdioWorkerTransport {
 }
 
 struct StreamConnectContext<'a> {
+    generation: u64,
     process: SupervisedProcess,
     worker_dir: Option<PathBuf>,
     config: &'a StdioWorkerConfig,
@@ -475,6 +583,7 @@ where
     )));
     let alive = Arc::new(AtomicBool::new(true));
     let max_frame_bytes = ctx.config.max_frame_bytes;
+    let generation = ctx.generation;
 
     let reader_pending = Arc::clone(&pending);
     let reader_events = Arc::clone(&events);
@@ -543,6 +652,8 @@ where
     .abort_handle();
 
     let mut provisional = WorkerConnection {
+        generation,
+        max_frame_bytes,
         writer: AsyncMutex::new(writer),
         pending,
         events,
@@ -584,6 +695,10 @@ where
             )));
         }
     };
+    if let Err(error) = validate_worker_ready_info(&ready) {
+        provisional.shutdown(Duration::from_secs(1)).await;
+        return Err(error);
+    }
     provisional.ready = ready;
     Ok(Arc::new(provisional))
 }
@@ -597,11 +712,71 @@ fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, reason: &str) {
     }
 }
 
+fn effective_worker_env(
+    config: &StdioWorkerConfig,
+    generation: Option<u64>,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = config
+        .allowed_env
+        .iter()
+        .filter(|(key, _)| !key.starts_with("OMS_FRIDA_"))
+        .cloned()
+        .collect();
+    if let Some(gen_id) = generation {
+        env.push(("OMS_FRIDA_WORKER_GENERATION".to_owned(), gen_id.to_string()));
+    }
+    env.push((
+        "OMS_FRIDA_MAX_FRAME_BYTES".to_owned(),
+        config.max_frame_bytes.to_string(),
+    ));
+    env.push((
+        "OMS_FRIDA_MAX_BUFFERED_MESSAGES".to_owned(),
+        config.max_buffered_messages.to_string(),
+    ));
+    env.push((
+        "OMS_FRIDA_MAX_BUFFERED_EVENT_BYTES".to_owned(),
+        config.max_buffered_event_bytes.to_string(),
+    ));
+    env.push((
+        "OMS_FRIDA_MAX_READ_BYTES".to_owned(),
+        config.max_read_bytes.to_string(),
+    ));
+    env.push((
+        "OMS_FRIDA_MAX_SCAN_BYTES".to_owned(),
+        config.max_scan_bytes.to_string(),
+    ));
+    env.push((
+        "OMS_FRIDA_MAX_WRITE_BYTES".to_owned(),
+        config.max_write_bytes.to_string(),
+    ));
+    env.push((
+        "OMS_FRIDA_MAX_SCRIPT_SOURCE_BYTES".to_owned(),
+        config.max_script_source_bytes.to_string(),
+    ));
+    env.push((
+        "OMS_FRIDA_ALLOW_NETWORK".to_owned(),
+        if config.allow_network { "1" } else { "0" }.to_owned(),
+    ));
+    if let Some(ref allowed_dev) = config.allowed_remote_device {
+        env.push(("OMS_FRIDA_ALLOWED_DEVICE".to_owned(), allowed_dev.clone()));
+    }
+    env
+}
+
 /// Build the [`ConfinementPolicy`] used to spawn the Frida Python worker subprocess.
 pub fn build_worker_confinement_policy(
     python_exec: &Path,
     worker_dir: &Path,
     config: &StdioWorkerConfig,
+) -> Result<ConfinementPolicy, FridaError> {
+    build_worker_confinement_policy_with_generation(python_exec, worker_dir, config, None)
+}
+
+fn build_worker_confinement_policy_with_generation(
+    python_exec: &Path,
+    worker_dir: &Path,
+    config: &StdioWorkerConfig,
+    generation: Option<u64>,
 ) -> Result<ConfinementPolicy, FridaError> {
     let canonical_python = canonicalize(python_exec).map_err(|error| {
         FridaError::Io(format!(
@@ -618,10 +793,11 @@ pub fn build_worker_confinement_policy(
         ConfinementPolicy::new(canonical_python, config.authorization_domain_id.clone())
             .with_read_only_path(worker_dir)
             .with_allow_network(config.allow_network)
+            .with_allow_unix_sockets(config.allow_unix_sockets)
             .with_allow_subprocess(false)
             .with_allow_standard_devices(true)
             .with_rlimits(rlimits)
-            .with_allowed_env(config.allowed_env.clone());
+            .with_allowed_env(effective_worker_env(config, generation));
 
     if config.workspace_dir.is_dir() {
         let canonical_ws = canonicalize(&config.workspace_dir).map_err(|error| {

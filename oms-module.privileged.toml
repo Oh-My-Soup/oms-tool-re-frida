@@ -1,0 +1,33 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/tool-re-frida-privileged"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "native_rpc_stdio"
+trust_class = "privileged_service"
+entrypoint = "bin/oms-tool-re-frida"
+description = "Unconfined privileged-service mode of the Frida live process dynamic instrumentation tool (CleanEnvProcess without OS seccomp/Landlock confinement)"
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "action_approval_classifier",
+    "frida_session_supervisor",
+    "streaming_progress",
+]
+
+[[interfaces.capabilities]]
+cap = "fs_read"
+root_handle = "workspace-root"
+
+[interfaces.capabilities.constraints]
+allow_list_dir = true
+allow_subdirectories = true
+
+[[interfaces.capabilities]]
+cap = "process_spawn"
+allowed_program_handles = ["frida-exec", "frida-worker"]
+allow_network = false

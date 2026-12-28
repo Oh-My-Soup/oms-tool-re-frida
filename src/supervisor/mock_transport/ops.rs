@@ -7,16 +7,73 @@ use serde_json::{Value, json};
 use super::{MockInner, MockScriptState, MockSessionState, push_message_locked};
 use crate::{
     error::FridaError,
+    policy::canonical_remote_tcp_origin,
     types::{
         FridaExportInfo, FridaHookInfo, FridaMemoryRead, FridaMessageKind, FridaMessageRecord,
-        FridaModuleInfo, FridaRangeInfo, FridaResolvedSymbol, FridaRuntimeSnapshot, FridaScanMatch,
-        FridaScriptInfo, FridaSessionInfo,
+        FridaModuleInfo, FridaProcessIdentity, FridaProcessInfo, FridaRangeInfo,
+        FridaResolvedSymbol, FridaRuntimeSnapshot, FridaScanMatch, FridaScriptInfo,
+        FridaSessionInfo,
     },
 };
 
 fn next_prefixed_id(inner: &mut MockInner, prefix: &str) -> String {
     inner.next_id = inner.next_id.saturating_add(1);
     format!("{prefix}-{}", inner.next_id)
+}
+
+fn identity_from_proc(proc_info: &FridaProcessInfo) -> FridaProcessIdentity {
+    FridaProcessIdentity {
+        pid: proc_info.pid,
+        name: proc_info.name.clone(),
+        executable_path: proc_info.executable_path.clone(),
+        start_time: proc_info.start_time.clone(),
+        uid: proc_info.uid,
+    }
+}
+
+fn verify_pinned_identity(
+    processes: &[FridaProcessInfo],
+    pinned: Option<&FridaProcessIdentity>,
+    action: &str,
+) -> Result<(), FridaError> {
+    let Some(expected) = pinned else {
+        return Err(FridaError::WorkerOperation(format!(
+            "refusing {action}: stable process identity is not pinned"
+        )));
+    };
+    let Some(current) = processes
+        .iter()
+        .find(|proc_info| proc_info.pid == expected.pid)
+    else {
+        return Err(FridaError::WorkerOperation(format!(
+            "refusing {action}: process pid {} no longer exists",
+            expected.pid
+        )));
+    };
+    if current.name != expected.name
+        || current.executable_path != expected.executable_path
+        || current.start_time != expected.start_time
+        || current.uid != expected.uid
+    {
+        return Err(FridaError::WorkerOperation(format!(
+            "refusing {action}: process identity changed for pid {} (PID reuse detected)",
+            expected.pid
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn cleanup_pending_spawns(inner: &mut MockInner) {
+    let pending_pids: Vec<u32> = inner
+        .sessions
+        .values()
+        .filter(|state| state.spawned && state.info.pending_resume && state.info.detached.is_none())
+        .map(|state| state.info.pid)
+        .collect();
+    for pid in pending_pids {
+        inner.killed_pids.push(pid);
+        inner.processes.retain(|proc_info| proc_info.pid != pid);
+    }
 }
 
 pub(super) fn require_live_session<'a>(
@@ -39,6 +96,29 @@ pub(super) fn require_live_session<'a>(
     Ok(state)
 }
 
+pub(super) fn op_inspect_target(inner: &MockInner, params: &Value) -> Result<Value, FridaError> {
+    let pid_arg = params
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|val| u32::try_from(val).ok());
+    let name_arg = params.get("name").and_then(Value::as_str);
+    if pid_arg.is_none() && name_arg.is_none() {
+        return Err(FridaError::InvalidArgument(
+            "inspect_target requires pid or name".to_owned(),
+        ));
+    }
+    let matches: Vec<FridaProcessIdentity> = inner
+        .processes
+        .iter()
+        .filter(|proc_info| {
+            pid_arg.is_none_or(|pid| proc_info.pid == pid)
+                && name_arg.is_none_or(|name| proc_info.name == name)
+        })
+        .map(identity_from_proc)
+        .collect();
+    serde_json::to_value(matches).map_err(|error| encode_err(&error))
+}
+
 pub(super) fn op_attach(inner: &mut MockInner, params: &Value) -> Result<Value, FridaError> {
     let device = params
         .get("device")
@@ -51,40 +131,59 @@ pub(super) fn op_attach(inner: &mut MockInner, params: &Value) -> Result<Value, 
         .and_then(|val| u32::try_from(val).ok());
     let name_arg = params.get("name").and_then(Value::as_str);
 
-    let (pid, name) = if let Some(pid) = pid_arg {
-        let found_name = inner
+    let proc_info = if let Some(pid) = pid_arg {
+        inner
             .processes
             .iter()
-            .find(|proc_info| proc_info.pid == pid)
-            .map(|proc_info| proc_info.name.clone());
-        (pid, found_name.or_else(|| name_arg.map(str::to_owned)))
+            .find(|entry| entry.pid == pid)
+            .cloned()
+            .ok_or_else(|| FridaError::NotFound(format!("process not found: pid {pid}")))?
     } else if let Some(target_name) = name_arg {
-        let found = inner
+        inner
             .processes
             .iter()
-            .find(|proc_info| proc_info.name == target_name)
-            .ok_or_else(|| FridaError::NotFound(format!("process not found: {target_name}")))?;
-        (found.pid, Some(found.name.clone()))
+            .find(|entry| entry.name == target_name)
+            .cloned()
+            .ok_or_else(|| FridaError::NotFound(format!("process not found: {target_name}")))?
     } else {
         return Err(FridaError::InvalidArgument(
             "attach requires pid or name".to_owned(),
         ));
     };
 
+    let actual_identity = identity_from_proc(&proc_info);
+    if let Some(expected_val) = params.get("expectedIdentity") {
+        let expected: FridaProcessIdentity =
+            serde_json::from_value(expected_val.clone()).map_err(|error| {
+                FridaError::WorkerProtocol(format!("invalid expectedIdentity: {error}"))
+            })?;
+        if actual_identity != expected {
+            return Err(FridaError::WorkerOperation(format!(
+                "attach rejected: live process identity changed for pid {} (PID reuse detected)",
+                actual_identity.pid
+            )));
+        }
+    }
+
     let sid = next_prefixed_id(inner, "session");
+    let origin = canonical_remote_tcp_origin(&device);
     let info = FridaSessionInfo {
         id: sid.clone(),
-        pid,
-        name,
+        pid: actual_identity.pid,
+        name: Some(actual_identity.name.clone()),
         device,
         scripts: Vec::new(),
         detached: None,
         pending_resume: false,
+        agent_installed: inner.next_attach_agent_installed,
+        process_identity: Some(actual_identity),
+        origin,
     };
     inner.sessions.insert(
         sid,
         MockSessionState {
             info: info.clone(),
+            spawned: false,
             scripts: BTreeMap::new(),
             hooks: BTreeMap::new(),
             next_hook_id: 1,
@@ -106,6 +205,21 @@ pub(super) fn op_spawn(inner: &mut MockInner, params: &Value) -> Result<Value, F
     inner.next_spawn_pid = inner.next_spawn_pid.saturating_add(1);
     let pid = inner.next_spawn_pid;
     let sid = next_prefixed_id(inner, "session");
+    let identity = FridaProcessIdentity {
+        pid,
+        name: program.to_owned(),
+        executable_path: Some(program.to_owned()),
+        start_time: Some(format!("2026-12-28T09:30:{:02}Z", pid % 60)),
+        uid: Some(1000),
+    };
+    inner.processes.push(FridaProcessInfo {
+        pid: identity.pid,
+        name: identity.name.clone(),
+        executable_path: identity.executable_path.clone(),
+        start_time: identity.start_time.clone(),
+        uid: identity.uid,
+    });
+    let origin = canonical_remote_tcp_origin(&device);
     let info = FridaSessionInfo {
         id: sid.clone(),
         pid,
@@ -114,11 +228,15 @@ pub(super) fn op_spawn(inner: &mut MockInner, params: &Value) -> Result<Value, F
         scripts: Vec::new(),
         detached: None,
         pending_resume: true,
+        agent_installed: true,
+        process_identity: Some(identity),
+        origin,
     };
     inner.sessions.insert(
         sid,
         MockSessionState {
             info: info.clone(),
+            spawned: true,
             scripts: BTreeMap::new(),
             hooks: BTreeMap::new(),
             next_hook_id: 1,
@@ -132,15 +250,28 @@ pub(super) fn op_resume(inner: &mut MockInner, params: &Value) -> Result<Value, 
         .get("session")
         .and_then(Value::as_str)
         .ok_or_else(|| FridaError::InvalidArgument("resume requires session".to_owned()))?;
+    let pinned = {
+        let state = inner
+            .sessions
+            .get(sid)
+            .ok_or_else(|| FridaError::NotFound(format!("unknown session: {sid}")))?;
+        if let Some(reason) = &state.info.detached {
+            return Err(FridaError::WorkerOperation(format!(
+                "session {sid} is detached ({reason})"
+            )));
+        }
+        if !state.info.pending_resume {
+            return Err(FridaError::WorkerOperation(format!(
+                "session {sid} is not pending resume"
+            )));
+        }
+        state.info.process_identity.clone()
+    };
+    verify_pinned_identity(&inner.processes, pinned.as_ref(), "resume")?;
     let state = inner
         .sessions
         .get_mut(sid)
         .ok_or_else(|| FridaError::NotFound(format!("unknown session: {sid}")))?;
-    if let Some(reason) = &state.info.detached {
-        return Err(FridaError::WorkerOperation(format!(
-            "session {sid} is detached ({reason})"
-        )));
-    }
     state.info.pending_resume = false;
     serde_json::to_value(&state.info).map_err(|error| encode_err(&error))
 }
@@ -150,6 +281,19 @@ pub(super) fn op_kill(inner: &mut MockInner, params: &Value) -> Result<Value, Fr
         .get("session")
         .and_then(Value::as_str)
         .ok_or_else(|| FridaError::InvalidArgument("kill requires session".to_owned()))?;
+    let pinned = {
+        let state = inner
+            .sessions
+            .get(sid)
+            .ok_or_else(|| FridaError::NotFound(format!("unknown session: {sid}")))?;
+        if let Some(reason) = &state.info.detached {
+            return Err(FridaError::WorkerOperation(format!(
+                "session {sid} is detached ({reason})"
+            )));
+        }
+        state.info.process_identity.clone()
+    };
+    verify_pinned_identity(&inner.processes, pinned.as_ref(), "kill")?;
     let pid = {
         let state = inner
             .sessions
@@ -159,6 +303,8 @@ pub(super) fn op_kill(inner: &mut MockInner, params: &Value) -> Result<Value, Fr
         state.info.pending_resume = false;
         state.info.pid
     };
+    inner.killed_pids.push(pid);
+    inner.processes.retain(|proc_info| proc_info.pid != pid);
     push_message_locked(
         inner,
         FridaMessageKind::Detached,
@@ -175,7 +321,7 @@ pub(super) fn op_detach(inner: &mut MockInner, params: &Value) -> Result<Value, 
         .get("session")
         .and_then(Value::as_str)
         .ok_or_else(|| FridaError::InvalidArgument("detach requires session".to_owned()))?;
-    let removed_scripts: Vec<String> = {
+    let (removed_scripts, pending_spawn_pid): (Vec<String>, Option<u32>) = {
         let state = inner
             .sessions
             .get_mut(sid)
@@ -185,14 +331,19 @@ pub(super) fn op_detach(inner: &mut MockInner, params: &Value) -> Result<Value, 
                 "session {sid} is already detached ({reason})"
             )));
         }
+        let kill_pid = (state.spawned && state.info.pending_resume).then_some(state.info.pid);
         state.info.detached = Some("detached by request".to_owned());
         state.info.pending_resume = false;
         let ids: Vec<String> = state.scripts.keys().cloned().collect();
         state.scripts.clear();
         state.info.scripts.clear();
         state.hooks.clear();
-        ids
+        (ids, kill_pid)
     };
+    if let Some(pid) = pending_spawn_pid {
+        inner.killed_pids.push(pid);
+        inner.processes.retain(|proc_info| proc_info.pid != pid);
+    }
     for script_id in removed_scripts {
         inner.script_owner.remove(&script_id);
     }

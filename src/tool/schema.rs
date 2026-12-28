@@ -1,4 +1,5 @@
-//! JSON Schema definition and strict parameter validation for all 27 [`FridaAction`] variants.
+//! JSON Schema definition and strict parameter validation for all 27 [`FridaAction`] variants,
+//! including pre-serialization `call_args` count, nesting-depth, and byte bounds (`CS-37`).
 
 use serde_json::{Value, json};
 
@@ -6,8 +7,9 @@ use crate::{
     error::FridaError,
     policy::FridaToolConfig,
     types::{
-        FridaAction, FridaToolInput, MAX_HOOK_NARGS, MAX_IDENTIFIER_BYTES, MAX_LIST_LIMIT,
-        MAX_SCAN_PATTERN_BYTES, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS,
+        FridaAction, FridaToolInput, MAX_CALL_ARG_DEPTH, MAX_CALL_ARGS, MAX_CALL_ARGS_BYTES,
+        MAX_HOOK_NARGS, MAX_IDENTIFIER_BYTES, MAX_LIST_LIMIT, MAX_SCAN_PATTERN_BYTES,
+        MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS,
     },
 };
 
@@ -35,6 +37,10 @@ pub(super) fn frida_input_schema_json() -> Value {
             "name": {
                 "type": "string",
                 "description": "attach: process name; load: script label."
+            },
+            "target_id": {
+                "type": "string",
+                "description": "attach only: optional allowlist target rule identifier bound to frida-attach:<target_id>."
             },
             "program": {
                 "type": "string",
@@ -76,7 +82,8 @@ pub(super) fn frida_input_schema_json() -> Value {
             },
             "call_args": {
                 "type": "array",
-                "description": "call only: JSON arguments forwarded to the RPC method."
+                "maxItems": MAX_CALL_ARGS,
+                "description": "call only: bounded JSON arguments forwarded to the RPC method."
             },
             "target": {
                 "type": "string",
@@ -122,11 +129,11 @@ pub(super) fn frida_input_schema_json() -> Value {
             "strings": {
                 "type": "array",
                 "items": { "type": "integer", "minimum": 0, "maximum": 7 },
-                "description": "hook only: argument indices to also decode as UTF-8/UTF-16 strings."
+                "description": "hook only: argument indices to also decode as bounded UTF-8/UTF-16 strings."
             },
             "backtrace": {
                 "type": "boolean",
-                "description": "hook only: capture a stack backtrace on entry."
+                "description": "hook only: capture a bounded stack backtrace on entry."
             },
             "retval": {
                 "type": "boolean",
@@ -169,6 +176,7 @@ pub(super) fn validate_input(
     validate_opt_identifier("session", input.session.as_deref())?;
     validate_opt_identifier("script", input.script.as_deref())?;
     validate_opt_identifier("name", input.name.as_deref())?;
+    validate_opt_identifier("target_id", input.target_id.as_deref())?;
     validate_opt_identifier("method", input.method.as_deref())?;
     validate_opt_identifier("target", input.target.as_deref())?;
     validate_opt_identifier("module", input.module.as_deref())?;
@@ -182,6 +190,16 @@ pub(super) fn validate_input(
             "`script_file` is only valid for load and eval, not {}",
             input.action.as_str()
         )));
+    }
+
+    if let Some(ref call_args) = input.call_args {
+        if input.action != FridaAction::Call {
+            return Err(FridaError::InvalidArgument(format!(
+                "`call_args` is only valid for call, not {}",
+                input.action.as_str()
+            )));
+        }
+        validate_call_args_bounds(call_args)?;
     }
 
     if let Some(limit) = input.limit {
@@ -357,6 +375,75 @@ pub(super) fn validate_input(
             require_non_empty("hook", input.hook.as_deref(), input.action)
         }
     }
+}
+
+/// Enforce count, nesting depth, and byte budget on `call_args` BEFORE serialization (`CS-37`).
+pub(super) fn validate_call_args_bounds(args: &[Value]) -> Result<(), FridaError> {
+    if args.len() > MAX_CALL_ARGS {
+        return Err(FridaError::LimitExceeded(format!(
+            "call_args count {} exceeds limit {MAX_CALL_ARGS}",
+            args.len()
+        )));
+    }
+    let mut remaining = MAX_CALL_ARGS_BYTES;
+    for arg in args {
+        account_json_value(arg, 1, &mut remaining)?;
+    }
+    Ok(())
+}
+
+fn account_json_value(
+    value: &Value,
+    depth: usize,
+    remaining_bytes: &mut usize,
+) -> Result<(), FridaError> {
+    if depth > MAX_CALL_ARG_DEPTH {
+        return Err(FridaError::LimitExceeded(format!(
+            "call_args nesting depth exceeds cap {MAX_CALL_ARG_DEPTH}"
+        )));
+    }
+    let cost = match value {
+        Value::Null => 4,
+        Value::Bool(flag) => {
+            if *flag {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(num) => num.to_string().len(),
+        Value::String(text) => text.len().saturating_add(2),
+        Value::Array(_) | Value::Object(_) => 2,
+    };
+    *remaining_bytes = remaining_bytes.checked_sub(cost).ok_or_else(|| {
+        FridaError::LimitExceeded(format!("call_args exceeds {MAX_CALL_ARGS_BYTES} byte cap"))
+    })?;
+
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                *remaining_bytes = remaining_bytes.checked_sub(1).ok_or_else(|| {
+                    FridaError::LimitExceeded(format!(
+                        "call_args exceeds {MAX_CALL_ARGS_BYTES} byte cap"
+                    ))
+                })?;
+                account_json_value(item, depth.saturating_add(1), remaining_bytes)?;
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                let key_cost = key.len().saturating_add(4);
+                *remaining_bytes = remaining_bytes.checked_sub(key_cost).ok_or_else(|| {
+                    FridaError::LimitExceeded(format!(
+                        "call_args exceeds {MAX_CALL_ARGS_BYTES} byte cap"
+                    ))
+                })?;
+                account_json_value(item, depth.saturating_add(1), remaining_bytes)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+    Ok(())
 }
 
 /// Validate a hex payload (allowing whitespace and `:` separators) and return decoded byte count.

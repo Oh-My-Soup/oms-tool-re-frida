@@ -1,0 +1,1532 @@
+//! Hermetic real-worker integration tests executing the ACTUAL embedded `FRIDA_WORKER_SCRIPT`
+//! via a real `python3` subprocess under [`ConfinedStdioWorkerTransport`], paired with a
+//! workspace-contained fake `frida` Python package so all tests run 100% offline without network
+//! access or touching host processes.
+//!
+//! Validates:
+//! - Real worker startup, NDJSON protocol handshake, and Frida >= 17 version validation (both
+//!   positive startup and fail-closed rejection of incompatible Frida < 17).
+//! - Eager `AGENT_SOURCE` installation during `attach`/`spawn` and zero lazy JS injection on
+//!   read-only actions.
+//! - Pinned process identity preventing numeric-PID reuse attacks on `resume` and `kill`.
+//! - Cleanup of still-suspended spawned targets on spawn-attach failure, agent-load failure,
+//!   `detach`, `shutdown`, and stdin EOF (retirement).
+//! - Worker-side pre-allocation byte, row, frame, and `call_args` limits plus device network
+//!   pinning.
+
+#![allow(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::unwrap_used,
+    reason = "hermetic real-worker integration tests"
+)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use oms_contracts::{
+    BranchId, CapabilitySpec, FsConstraints, LogicalCallId, NetworkProtocol, RedirectPolicy,
+    ResourceHandleId, SessionId, ToolInvocation, TurnId,
+};
+use oms_sdk::{
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError, Tool,
+    ToolExecutionContext,
+};
+use oms_tool_re_frida::{
+    ConfinedStdioWorkerTransport, FRIDA_EXEC_HANDLE, FRIDA_TOOL_ID, FRIDA_WORKER_HANDLE,
+    FridaAttachTargetRule, FridaError, FridaExecutionMode, FridaTool, FridaToolConfig,
+    FridaWorkerTransport, StdioWorkerConfig, WORKSPACE_ROOT_HANDLE, default_sanitized_frida_env,
+    frida_attach_handle,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// Hermetic Python fake `frida` package written into `<workspace>/hermetic_site/frida/__init__.py`
+/// so the REAL `FRIDA_WORKER_SCRIPT` runs end-to-end under real `python3` and records every
+/// `create_script`, `load`, `attach`, `spawn`, `resume`, `kill`, and `detach` call.
+const HERMETIC_FAKE_FRIDA_PY: &str = r#"
+import json
+import os
+import sys
+
+__version__ = os.environ.get("FAKE_FRIDA_VERSION", "17.17.0")
+_STATE_FILE = os.environ.get("FAKE_FRIDA_STATE_FILE", "")
+
+
+def _load_overrides():
+    if not _STATE_FILE or not os.path.exists(_STATE_FILE):
+        return {}
+    try:
+        with open(_STATE_FILE, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception:
+        return {}
+
+
+def _log_event(kind, detail):
+    log_path = os.environ.get("FAKE_FRIDA_LOG_FILE", "")
+    if not log_path:
+        return
+    with open(log_path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"event": kind, "detail": detail}) + "\n")
+
+
+class _Core:
+    class RPCException(Exception):
+        pass
+
+
+core = _Core()
+
+
+class _FakeExports:
+    def __init__(self, script):
+        self._script = script
+
+    def read(self, spec, size):
+        return {"address": str(spec), "size": size, "hex": "41" * min(size, 64)}
+
+    def modules(self, filt, limit):
+        return [{"name": "libdemo.so", "base": "0x1000", "size": 4096, "path": "/ws/libdemo.so"}]
+
+    def write(self, spec, hex_payload):
+        _log_event("agent_write", {"spec": str(spec), "len": len(hex_payload)})
+        return {"address": str(spec), "size": len(hex_payload) // 2}
+
+    def hooks(self):
+        return []
+
+    def evaluate(self, source):
+        if source == "__HUGE_OUTBOUND__":
+            return "Z" * 16384
+        if source == "__SPAM_MESSAGES__":
+            for idx in range(20):
+                self._script._emit_msg({"type": "send", "payload": {"idx": idx, "blob": "B" * 400}}, b"D" * 128)
+            return "spammed"
+        return {"eval": source}
+
+    def echo(self, *args):
+        _log_event("rpc_call_echo", {"argc": len(args)})
+        return list(args)
+
+
+class _FakeScript:
+    def __init__(self, session, source, name):
+        self.session = session
+        self.source = source
+        self.name = name
+        self._listeners = []
+        self.exports_sync = _FakeExports(self)
+        self.loaded = False
+
+    def on(self, event, callback):
+        if event == "message":
+            self._listeners.append(callback)
+
+    def _emit_msg(self, message, data=None):
+        for cb in list(self._listeners):
+            cb(message, data)
+
+    def load(self):
+        overrides = _load_overrides()
+        _log_event("script_load", {"name": self.name, "pid": self.session.pid})
+        if overrides.get("fail_agent_load") and self.name == "oms-agent":
+            raise RuntimeError("injected agent load failure")
+        self.loaded = True
+
+    def unload(self):
+        _log_event("script_unload", {"name": self.name, "pid": self.session.pid})
+
+
+class _FakeSession:
+    def __init__(self, pid):
+        self.pid = pid
+        self.is_detached = False
+        self._listeners = []
+
+    def on(self, event, callback):
+        self._listeners.append((event, callback))
+
+    def create_script(self, source, name=None):
+        _log_event("create_script", {"name": name, "pid": self.pid, "len": len(source)})
+        return _FakeScript(self, source, name or "unnamed")
+
+    def detach(self):
+        self.is_detached = True
+        _log_event("session_detach", {"pid": self.pid})
+        for event, cb in list(self._listeners):
+            if event == "detached":
+                cb("detached-by-request", None)
+
+
+class _FakeProc:
+    def __init__(self, pid, name, path, started, uid=1000):
+        self.pid = pid
+        self.name = name
+        self.parameters = {"path": path, "started": started, "uid": uid}
+
+
+class _FakeDevice:
+    def __init__(self, dev_id, name, kind):
+        self.id = dev_id
+        self.name = name
+        self.type = kind
+        self._next_spawn_pid = 51000
+        self._spawned_procs = {}
+        self._output_listeners = []
+
+    def on(self, event, cb):
+        if event == "output":
+            self._output_listeners.append(cb)
+
+    def enumerate_processes(self, pids=None, scope="minimal"):
+        overrides = _load_overrides()
+        procs = {
+            42420: _FakeProc(42420, "target_app", "/workspace/target_app", "2026-12-28T09:00:00Z", 1000),
+            **self._spawned_procs,
+        }
+        for pid_str, spec in overrides.get("processes", {}).items():
+            pid_int = int(pid_str)
+            if spec is None:
+                procs.pop(pid_int, None)
+            else:
+                procs[pid_int] = _FakeProc(
+                    pid_int,
+                    spec["name"],
+                    spec.get("path"),
+                    spec.get("started"),
+                    spec.get("uid", 1000),
+                )
+        items = list(procs.values())
+        if pids is not None:
+            wanted = set(pids)
+            items = [p for p in items if p.pid in wanted]
+        return items
+
+    def enumerate_applications(self):
+        return []
+
+    def attach(self, pid):
+        overrides = _load_overrides()
+        _log_event("device_attach", {"device": self.id, "pid": pid})
+        if overrides.get("fail_attach_pid") == pid or overrides.get("fail_next_spawn_attach"):
+            raise RuntimeError(f"injected attach failure for pid {pid}")
+        return _FakeSession(int(pid))
+
+    def spawn(self, target, stdio="pipe", **kwargs):
+        overrides = _load_overrides()
+        self._next_spawn_pid += 1
+        pid = self._next_spawn_pid
+        prog = target[0] if isinstance(target, list) else str(target)
+        started = None if overrides.get("omit_spawn_started") else f"2026-12-28T09:40:{pid % 60:02d}Z"
+        self._spawned_procs[pid] = _FakeProc(pid, prog, prog, started, 1000)
+        _log_event("device_spawn", {"device": self.id, "pid": pid, "program": prog})
+        return pid
+
+    def resume(self, pid):
+        _log_event("device_resume", {"device": self.id, "pid": pid})
+
+    def kill(self, pid):
+        self._spawned_procs.pop(int(pid), None)
+        _log_event("device_kill", {"device": self.id, "pid": pid})
+
+
+_DEVICES = {
+    "local": _FakeDevice("local", "Hermetic Local", "local"),
+    "usb": _FakeDevice("usb", "Hermetic USB", "usb"),
+    "remote": _FakeDevice("remote", "Hermetic Remote", "remote"),
+    "127.0.0.1:27042": _FakeDevice("127.0.0.1:27042", "Hermetic TCP", "remote"),
+}
+
+
+def enumerate_devices():
+    return list(_DEVICES.values())
+
+
+def get_local_device():
+    return _DEVICES["local"]
+
+
+def get_usb_device(timeout=5):
+    return _DEVICES["usb"]
+
+
+def get_remote_device():
+    return _DEVICES["remote"]
+
+
+def get_device(device_id, timeout=5):
+    if device_id in _DEVICES:
+        return _DEVICES[device_id]
+    return _FakeDevice(device_id, f"Device {device_id}", "remote")
+"#;
+
+fn find_python3() -> Option<PathBuf> {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["python3.exe", "python.exe"]
+    } else {
+        &["python3", "python"]
+    };
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in candidates {
+            let full = dir.join(name);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+fn setup_hermetic_site(workspace: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let site_dir = workspace.join("hermetic_site");
+    let pkg_dir = site_dir.join("frida");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(pkg_dir.join("__init__.py"), HERMETIC_FAKE_FRIDA_PY).unwrap();
+    let state_file = workspace.join("fake_state.json");
+    let log_file = workspace.join("fake_events.jsonl");
+    fs::write(&state_file, "{}").unwrap();
+    (site_dir, state_file, log_file)
+}
+
+fn read_event_log(log_file: &Path) -> Vec<Value> {
+    let Ok(content) = fs::read_to_string(log_file) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
+}
+
+fn build_hermetic_worker_config(
+    workspace: &Path,
+    python: &Path,
+    site_dir: &Path,
+    state_file: &Path,
+    log_file: &Path,
+    frida_version: &str,
+    execution_mode: FridaExecutionMode,
+) -> StdioWorkerConfig {
+    let mut env = default_sanitized_frida_env(workspace);
+    env.push((
+        "PYTHONPATH".to_owned(),
+        site_dir.to_string_lossy().into_owned(),
+    ));
+    env.push(("FAKE_FRIDA_VERSION".to_owned(), frida_version.to_owned()));
+    env.push((
+        "FAKE_FRIDA_STATE_FILE".to_owned(),
+        state_file.to_string_lossy().into_owned(),
+    ));
+    env.push((
+        "FAKE_FRIDA_LOG_FILE".to_owned(),
+        log_file.to_string_lossy().into_owned(),
+    ));
+    let mut cfg = StdioWorkerConfig::minimal(
+        workspace.to_path_buf(),
+        "oms/tool-re-frida-real-worker-test",
+        env,
+        64 * 1024,
+    );
+    cfg.python_executable = Some(python.to_path_buf());
+    cfg.execution_mode = execution_mode;
+    cfg
+}
+
+#[tokio::test]
+async fn real_python_worker_startup_protocol_and_version_validation_under_confined_transport() {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    // 1. Positive real-worker startup under CleanEnvProcess (and OsConfined on Linux when supported).
+    let cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    let transport = ConfinedStdioWorkerTransport::new(cfg);
+    let ready = transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+    assert_eq!(ready.protocol, 1);
+    assert_eq!(ready.frida_version, "17.17.0");
+    assert_ne!(ready.python, "");
+    assert!(transport.live_state().running);
+    assert!(transport.live_state().generation >= 1);
+
+    let devices = transport
+        .request(
+            "devices",
+            json!({}),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(devices.to_string().contains("Hermetic Local"));
+
+    // Local worker (`allow_network = false`) MUST reject remote devices inside worker.py!
+    let remote_err = transport
+        .request(
+            "processes",
+            json!({ "device": "127.0.0.1:27042" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        remote_err
+            .to_string()
+            .contains("network access is disabled"),
+        "local worker must reject remote device, got {remote_err:?}"
+    );
+    transport.shutdown(Duration::from_secs(5)).await.unwrap();
+    assert!(!transport.live_state().running);
+
+    // 2. Incompatible Frida version (< 17) MUST fail closed during handshake with WorkerProtocol!
+    let old_cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "16.5.9",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    let old_transport = ConfinedStdioWorkerTransport::new(old_cfg);
+    let ver_err = old_transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ver_err, FridaError::WorkerProtocol(_)),
+        "Frida 16.x must fail handshake validation, got {ver_err:?}"
+    );
+    assert!(!old_transport.live_state().running);
+
+    // 3. On Linux hosts with Landlock + seccomp support, also validate REAL OsConfined startup!
+    #[cfg(target_os = "linux")]
+    if oms_confinement::probe_confinement_support().is_ok() {
+        let mut confined_cfg = build_hermetic_worker_config(
+            temp.path(),
+            &python,
+            &site_dir,
+            &state_file,
+            &log_file,
+            "17.17.0",
+            FridaExecutionMode::OsConfined,
+        );
+        // Disable log-file writes inside read-only OsConfined sandbox (RLIMIT_FSIZE=0).
+        confined_cfg
+            .allowed_env
+            .retain(|(key, _)| key != "FAKE_FRIDA_LOG_FILE");
+        let confined_transport = ConfinedStdioWorkerTransport::new(confined_cfg);
+        let confined_ready = confined_transport
+            .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+            .await
+            .unwrap();
+        assert_eq!(confined_ready.protocol, 1);
+        assert_eq!(confined_ready.frida_version, "17.17.0");
+        confined_transport
+            .shutdown(Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn real_python_worker_eagerly_installs_agent_on_attach_and_forbids_lazy_js_on_read() {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    let cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    let transport = ConfinedStdioWorkerTransport::new(cfg);
+    transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+
+    // 1. Attach MUST eagerly install `oms-agent` right during `attach` and report agentInstalled=true.
+    let attached = transport
+        .request(
+            "attach",
+            json!({
+                "device": "local",
+                "pid": 42420,
+                "expectedIdentity": {
+                    "pid": 42420,
+                    "name": "target_app",
+                    "executablePath": "/workspace/target_app",
+                    "startTime": "2026-12-28T09:00:00Z",
+                    "uid": 1000
+                }
+            }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(attached.get("agentInstalled"), Some(&json!(true)));
+    let sid = attached
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    let events_after_attach = read_event_log(&log_file);
+    let create_count_after_attach = events_after_attach
+        .iter()
+        .filter(|entry| entry.get("event") == Some(&json!("create_script")))
+        .count();
+    assert_eq!(
+        create_count_after_attach, 1,
+        "oms-agent must be installed eagerly during attach"
+    );
+
+    // 2. Subsequent read-only `read` & `modules` MUST NOT call `create_script` again!
+    let rd = transport
+        .request(
+            "read",
+            json!({ "session": sid, "target": "0x1000", "size": 8 }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rd.get("size"), Some(&json!(8)));
+    let _mods = transport
+        .request(
+            "modules",
+            json!({ "session": sid }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+
+    let events_after_reads = read_event_log(&log_file);
+    let create_count_after_reads = events_after_reads
+        .iter()
+        .filter(|entry| entry.get("event") == Some(&json!("create_script")))
+        .count();
+    assert_eq!(
+        create_count_after_reads, 1,
+        "read actions must NEVER lazily inject scripts"
+    );
+
+    // 3. Spawn MUST also eagerly install `oms-agent`, and follow-up `read` triggers 0 scripts.
+    let spawned = transport
+        .request(
+            "spawn",
+            json!({ "device": "local", "program": "/workspace/spawned_eager" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spawned.get("agentInstalled"), Some(&json!(true)));
+    let spawn_sid = spawned
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let _spawn_rd = transport
+        .request(
+            "read",
+            json!({ "session": spawn_sid, "target": "0x1000", "size": 4 }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let create_count_after_spawn_read = read_event_log(&log_file)
+        .iter()
+        .filter(|entry| entry.get("event") == Some(&json!("create_script")))
+        .count();
+    assert_eq!(
+        create_count_after_spawn_read, 2,
+        "spawn installs oms-agent eagerly once and read adds zero lazy injections"
+    );
+
+    transport.shutdown(Duration::from_secs(5)).await.unwrap();
+}
+
+#[tokio::test]
+async fn real_python_worker_blocks_pid_reuse_and_cleans_suspended_spawns_on_every_exit_path() {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    let cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    let transport = ConfinedStdioWorkerTransport::new(cfg);
+    transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+
+    // 1. Spawn suspended target #1, then mutate fake process table to simulate PID reuse.
+    let spawn1 = transport
+        .request(
+            "spawn",
+            json!({ "device": "local", "program": "/workspace/bin1" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let sid1 = spawn1.get("id").and_then(Value::as_str).unwrap().to_owned();
+    let pid1 = spawn1.get("pid").and_then(Value::as_u64).unwrap();
+
+    fs::write(
+        &state_file,
+        json!({
+            "processes": {
+                pid1.to_string(): {
+                    "name": "unrelated_daemon",
+                    "path": "/usr/sbin/unrelated",
+                    "started": "2026-12-28T11:59:59Z",
+                    "uid": 1000
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let resume_err = transport
+        .request(
+            "resume",
+            json!({ "session": sid1 }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        resume_err.to_string().contains("PID reuse"),
+        "expected PID reuse denial on resume, got {resume_err:?}"
+    );
+    let kill_err = transport
+        .request(
+            "kill",
+            json!({ "session": sid1 }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        kill_err.to_string().contains("PID reuse"),
+        "expected PID reuse denial on kill, got {kill_err:?}"
+    );
+
+    // Confirm neither resume nor kill executed against reused pid1 while PID reuse was active!
+    let reuse_events = read_event_log(&log_file);
+    assert!(
+        !reuse_events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(pid1))
+        }),
+        "reused pid1 must NEVER be killed when process identity changed"
+    );
+    assert!(
+        !reuse_events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_resume"))
+                && entry.pointer("/detail/pid") == Some(&json!(pid1))
+        }),
+        "reused pid1 must NEVER be resumed when process identity changed"
+    );
+
+    // Clear PID-reuse override before testing cleanup paths.
+    fs::write(&state_file, "{}").unwrap();
+
+    // 2. Spawn fails during agent load -> worker MUST detach AND kill the suspended PID!
+    fs::write(&state_file, json!({ "fail_agent_load": true }).to_string()).unwrap();
+    let fail_load = transport
+        .request(
+            "spawn",
+            json!({ "device": "local", "program": "/workspace/bin_fail_load" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        fail_load
+            .to_string()
+            .contains("injected agent load failure")
+    );
+    fs::write(&state_file, "{}").unwrap();
+
+    let events = read_event_log(&log_file);
+    let failed_spawn_pid = events
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.get("event") == Some(&json!("device_spawn"))
+                && entry.pointer("/detail/program") == Some(&json!("/workspace/bin_fail_load"))
+        })
+        .and_then(|entry| entry.pointer("/detail/pid").and_then(Value::as_u64))
+        .unwrap();
+    assert!(
+        events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(failed_spawn_pid))
+        }),
+        "agent load failure during spawn must kill newly spawned suspended pid {failed_spawn_pid}"
+    );
+
+    // 3. Spawn fails during attach -> worker MUST kill the newly spawned suspended PID!
+    fs::write(
+        &state_file,
+        json!({ "fail_next_spawn_attach": true }).to_string(),
+    )
+    .unwrap();
+    let fail_attach = transport
+        .request(
+            "spawn",
+            json!({ "device": "local", "program": "/workspace/bin_fail_attach" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(fail_attach.to_string().contains("injected attach failure"));
+    fs::write(&state_file, "{}").unwrap();
+
+    let events = read_event_log(&log_file);
+    let failed_attach_pid = events
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.get("event") == Some(&json!("device_spawn"))
+                && entry.pointer("/detail/program") == Some(&json!("/workspace/bin_fail_attach"))
+        })
+        .and_then(|entry| entry.pointer("/detail/pid").and_then(Value::as_u64))
+        .unwrap();
+    assert!(
+        events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(failed_attach_pid))
+        }),
+        "attach failure during spawn must kill newly spawned suspended pid {failed_attach_pid}"
+    );
+
+    // 4. Spawn suspended target #2 -> `detach` MUST kill still-suspended spawn BEFORE `session.detach()`.
+    let spawn2 = transport
+        .request(
+            "spawn",
+            json!({ "device": "local", "program": "/workspace/bin_detach" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let sid2 = spawn2.get("id").and_then(Value::as_str).unwrap().to_owned();
+    let pid2 = spawn2.get("pid").and_then(Value::as_u64).unwrap();
+    transport
+        .request(
+            "detach",
+            json!({ "session": sid2 }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let events = read_event_log(&log_file);
+    let kill2_idx = events
+        .iter()
+        .position(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(pid2))
+        })
+        .expect("detach must kill still-suspended spawned pid");
+    let detach2_idx = events
+        .iter()
+        .position(|entry| {
+            entry.get("event") == Some(&json!("session_detach"))
+                && entry.pointer("/detail/pid") == Some(&json!(pid2))
+        })
+        .expect("detach must also detach the session");
+    assert!(
+        kill2_idx < detach2_idx,
+        "suspended spawn must be killed BEFORE session.detach() fires on_detached (kill_idx={kill2_idx}, detach_idx={detach2_idx})"
+    );
+
+    // 4b. Spawn suspended target #2b, then simulate PID reuse BEFORE `detach`:
+    //     `detach` MUST fail closed on PID reuse and NEVER call `device.kill(pid_reused)`!
+    let spawn_reused = transport
+        .request(
+            "spawn",
+            json!({ "device": "local", "program": "/workspace/bin_detach_reused" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let sid_reused = spawn_reused
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let pid_reused = spawn_reused.get("pid").and_then(Value::as_u64).unwrap();
+    fs::write(
+        &state_file,
+        json!({
+            "processes": {
+                pid_reused.to_string(): {
+                    "name": "reused_other_proc",
+                    "path": "/usr/bin/reused_other_proc",
+                    "started": "2026-12-28T12:00:00Z",
+                    "uid": 999
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    transport
+        .request(
+            "detach",
+            json!({ "session": sid_reused }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let events_after_reused_detach = read_event_log(&log_file);
+    assert!(
+        !events_after_reused_detach.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(pid_reused))
+        }),
+        "detach cleanup must NEVER kill a reused PID ({pid_reused})"
+    );
+    fs::write(&state_file, "{}").unwrap();
+
+    // 4c. Process with NO stable identity anchor (`started: None`, no `pidfd`) must fail closed
+    //     on `kill` AND `detach` (never falling through to bare numeric `device.kill(pid)`!).
+    fs::write(
+        &state_file,
+        json!({ "omit_spawn_started": true }).to_string(),
+    )
+    .unwrap();
+    let spawn_unanchored = transport
+        .request(
+            "spawn",
+            json!({ "device": "local", "program": "/workspace/bin_no_anchor" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let sid_unanchored = spawn_unanchored
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let pid_unanchored = spawn_unanchored.get("pid").and_then(Value::as_u64).unwrap();
+    let no_anchor_kill = transport
+        .request(
+            "kill",
+            json!({ "session": sid_unanchored }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        no_anchor_kill
+            .to_string()
+            .contains("stable process identity is not pinned"),
+        "unanchored kill must fail closed, got {no_anchor_kill:?}"
+    );
+    transport
+        .request(
+            "detach",
+            json!({ "session": sid_unanchored }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let events_no_anchor = read_event_log(&log_file);
+    assert!(
+        !events_no_anchor.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(pid_unanchored))
+        }),
+        "detach cleanup must fail closed without calling numeric device.kill on unanchored pid {pid_unanchored}"
+    );
+    fs::write(&state_file, "{}").unwrap();
+
+    // 4d. Spawn suspended target, then simulate UID change (PID reuse) BEFORE `kill` and `shutdown`:
+    //     both `kill` AND `shutdown` cleanup MUST fail closed and NEVER kill pid_uid_changed!
+    let spawn_uid_changed = transport
+        .request(
+            "spawn",
+            json!({ "device": "local", "program": "/workspace/bin_uid_reused" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let sid_uid_changed = spawn_uid_changed
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let pid_uid_changed = spawn_uid_changed
+        .get("pid")
+        .and_then(Value::as_u64)
+        .unwrap();
+    fs::write(
+        &state_file,
+        json!({
+            "processes": {
+                pid_uid_changed.to_string(): {
+                    "name": "/workspace/bin_uid_reused",
+                    "path": "/workspace/bin_uid_reused",
+                    "started": format!("2026-12-28T09:40:{:02}Z", pid_uid_changed % 60),
+                    "uid": 2000
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let uid_mismatch_kill = transport
+        .request(
+            "kill",
+            json!({ "session": sid_uid_changed }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(uid_mismatch_kill.to_string().contains("uid changed"));
+
+    // 5. Spawn suspended target #3 -> `shutdown` MUST kill still-suspended spawn #3 while NOT
+    //    killing PID-reused/uid-mismatched pid_uid_changed!
+    let spawn3 = transport
+        .request(
+            "spawn",
+            json!({ "device": "local", "program": "/workspace/bin_shutdown" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let pid3 = spawn3.get("pid").and_then(Value::as_u64).unwrap();
+    transport.shutdown(Duration::from_secs(5)).await.unwrap();
+
+    let events = read_event_log(&log_file);
+    assert!(
+        events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(pid3))
+        }),
+        "shutdown must kill still-suspended spawned pid {pid3}"
+    );
+    assert!(
+        !events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(pid_uid_changed))
+        }),
+        "shutdown cleanup must NEVER kill uid-mismatched reused pid {pid_uid_changed}"
+    );
+    // Confirm reused pid1 was never resumed at any point.
+    assert!(
+        !events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_resume"))
+                && entry.pointer("/detail/pid") == Some(&json!(pid1))
+        }),
+        "reused pid1 must NEVER be resumed"
+    );
+
+    // 6. Stdin EOF (unplanned host disconnect / retirement without `shutdown` RPC) MUST STILL
+    //    clean up and kill still-suspended spawned processes via `Worker.serve()` `finally:`!
+    fs::write(&state_file, "{}").unwrap();
+    let eof_log = temp.path().join("eof_events.jsonl");
+    let worker_script_path = temp.path().join("worker_eof.py");
+    fs::write(&worker_script_path, oms_tool_re_frida::FRIDA_WORKER_SCRIPT).unwrap();
+    let mut child = tokio::process::Command::new(&python)
+        .args(["-u", "--", &worker_script_path.to_string_lossy()])
+        .env_clear()
+        .env("PYTHONPATH", &site_dir)
+        .env("FAKE_FRIDA_VERSION", "17.17.0")
+        .env("FAKE_FRIDA_STATE_FILE", &state_file)
+        .env("FAKE_FRIDA_LOG_FILE", &eof_log)
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut child_stdin = child.stdin.take().unwrap();
+    let child_stdout = child.stdout.take().unwrap();
+    let mut reader = tokio::io::BufReader::new(child_stdout);
+    tokio::io::AsyncWriteExt::write_all(
+        &mut child_stdin,
+        b"{\"id\":\"r1\",\"op\":\"spawn\",\"device\":\"local\",\"program\":\"/workspace/bin_eof\"}\n",
+    )
+    .await
+    .unwrap();
+    tokio::io::AsyncWriteExt::flush(&mut child_stdin)
+        .await
+        .unwrap();
+    let mut reply_line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut reply_line)
+        .await
+        .unwrap();
+    let reply_val: Value = serde_json::from_str(reply_line.trim()).unwrap();
+    let eof_pid = reply_val
+        .pointer("/result/pid")
+        .and_then(Value::as_u64)
+        .unwrap();
+    // Drop stdin immediately (EOF without sending `shutdown`) and wait for worker exit.
+    drop(child_stdin);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+
+    let eof_events = read_event_log(&eof_log);
+    assert!(
+        eof_events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(eof_pid))
+        }),
+        "stdin EOF without shutdown RPC must still kill still-suspended spawned pid {eof_pid}"
+    );
+}
+
+#[tokio::test]
+async fn real_python_worker_enforces_preallocation_frame_buffer_and_call_args_limits() {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    let mut cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    cfg.max_frame_bytes = 4096;
+    cfg.max_buffered_messages = 100;
+    cfg.max_buffered_event_bytes = 2048;
+    cfg.max_write_bytes = 4;
+    cfg.allow_network = true;
+    cfg.allowed_remote_device = Some("tcp://127.0.0.1:27042".to_owned());
+
+    let transport = ConfinedStdioWorkerTransport::new(cfg);
+    transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+
+    // 1. Pinned remote worker allows its pinned origin and refuses other remote hosts AND local.
+    let ok_remote = transport
+        .request(
+            "processes",
+            json!({ "device": "127.0.0.1:27042" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await;
+    assert!(ok_remote.is_ok());
+
+    for forbidden_dev in ["169.254.169.254:27042", "local", "usb"] {
+        let bad_dev = transport
+            .request(
+                "processes",
+                json!({ "device": forbidden_dev }),
+                Duration::from_secs(5),
+                &CancelSignal::never(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            bad_dev.to_string().contains("pinned to"),
+            "remote-pinned worker must refuse `{forbidden_dev}`, got {bad_dev:?}"
+        );
+    }
+
+    let attached = transport
+        .request(
+            "attach",
+            json!({ "device": "127.0.0.1:27042", "pid": 42420 }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let sid = attached
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    // 2. Worker-side outbound NDJSON cap: huge eval return fails cleanly with bounded error.
+    let huge_err = transport
+        .request(
+            "eval",
+            json!({ "session": sid, "source": "__HUGE_OUTBOUND__" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        huge_err.to_string().contains("byte frame cap"),
+        "expected outbound NDJSON frame cap error, got {huge_err:?}"
+    );
+
+    // 3. Worker-side byte-bounded message ring buffer evicts old messages even below count cap (100).
+    let _ = transport
+        .request(
+            "eval",
+            json!({ "session": sid, "source": "__SPAM_MESSAGES__" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let drained = transport
+        .request(
+            "messages",
+            json!({ "session": sid, "limit": 100 }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let dropped = drained.get("dropped").and_then(Value::as_u64).unwrap_or(0);
+    let returned = drained.get("returned").and_then(Value::as_u64).unwrap_or(0);
+    assert!(
+        dropped > 0 && returned < 20,
+        "byte-bounded worker ring buffer must evict oldest records (dropped={dropped}, returned={returned})"
+    );
+
+    // 4. Worker-side `op_call` enforces `args` count cap BEFORE invoking RPC export.
+    let loaded = transport
+        .request(
+            "load",
+            json!({ "session": sid, "source": "rpc.exports = { echo() {} };" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let script_id = loaded.get("id").and_then(Value::as_str).unwrap().to_owned();
+    let too_many_args: Vec<Value> = (0..40_u32).map(|num| json!(num)).collect();
+    let call_err = transport
+        .request(
+            "call",
+            json!({ "script": script_id, "method": "echo", "args": too_many_args }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(call_err.to_string().contains("exceeds cap"));
+    let events = read_event_log(&log_file);
+    assert!(
+        !events
+            .iter()
+            .any(|entry| entry.get("event") == Some(&json!("rpc_call_echo"))),
+        "worker op_call must reject oversized args BEFORE invoking target RPC export"
+    );
+
+    // 4b. Worker-side `op_write` enforces exact decoded hex byte cap (unspaced 5 bytes > 4 byte cap).
+    let write_cap_err = transport
+        .request(
+            "write",
+            json!({ "session": sid, "target": "0x1000", "data": "9090909090" }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        write_cap_err.to_string().contains("4 byte cap"),
+        "unspaced hex exceeding max_write_bytes must fail closed, got {write_cap_err:?}"
+    );
+    let events_write = read_event_log(&log_file);
+    assert!(
+        !events_write
+            .iter()
+            .any(|entry| entry.get("event") == Some(&json!("agent_write"))),
+        "oversized op_write must fail before calling agent write"
+    );
+
+    // 5. Host outbound NDJSON encoder rejects oversized outbound request BEFORE writing to worker.
+    let oversized_src = "A".repeat(8192);
+    let out_err = transport
+        .request(
+            "eval",
+            json!({ "session": sid, "source": oversized_src }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(out_err, FridaError::LimitExceeded(_)));
+
+    transport.shutdown(Duration::from_secs(5)).await.unwrap();
+
+    // 6. Worker-side `_read_bounded_stdin_line` rejects oversized raw inbound NDJSON line BEFORE
+    //    `json.loads` and continues handling subsequent valid requests cleanly.
+    let worker_path = temp.path().join("worker_inbound_cap.py");
+    fs::write(&worker_path, oms_tool_re_frida::FRIDA_WORKER_SCRIPT).unwrap();
+    let mut child = tokio::process::Command::new(&python)
+        .args(["-u", "--", &worker_path.to_string_lossy()])
+        .env_clear()
+        .env("PYTHONPATH", &site_dir)
+        .env("FAKE_FRIDA_VERSION", "17.17.0")
+        .env("OMS_FRIDA_MAX_FRAME_BYTES", "2048")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = tokio::io::BufReader::new(stdout);
+
+    let giant_line = format!(
+        "{{\"id\":\"big\",\"op\":\"ping\",\"pad\":\"{}\"}}\n",
+        "X".repeat(4096)
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, giant_line.as_bytes())
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, b"{\"id\":\"ok1\",\"op\":\"ping\"}\n")
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::flush(&mut stdin).await.unwrap();
+
+    let mut line1 = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line1)
+        .await
+        .unwrap();
+    assert!(
+        line1.contains("inbound request frame exceeded 2048 byte cap"),
+        "expected inbound frame cap rejection, got {line1}"
+    );
+    let mut line2 = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line2)
+        .await
+        .unwrap();
+    assert!(
+        line2.contains("\"id\":\"ok1\"") && line2.contains("\"ok\":true"),
+        "worker must remain healthy after rejecting oversized inbound frame, got {line2}"
+    );
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+}
+
+#[tokio::test]
+async fn real_multi_worker_local_and_remote_sessions_isolate_ids_ownership_snapshots_and_stop() {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    let mut env = default_sanitized_frida_env(temp.path());
+    env.push((
+        "PYTHONPATH".to_owned(),
+        site_dir.to_string_lossy().into_owned(),
+    ));
+    env.push(("FAKE_FRIDA_VERSION".to_owned(), "17.17.0".to_owned()));
+    env.push((
+        "FAKE_FRIDA_STATE_FILE".to_owned(),
+        state_file.to_string_lossy().into_owned(),
+    ));
+    env.push((
+        "FAKE_FRIDA_LOG_FILE".to_owned(),
+        log_file.to_string_lossy().into_owned(),
+    ));
+
+    let remote_dev = "127.0.0.1:27042";
+    let remote_origin = "tcp://127.0.0.1:27042";
+    let config = FridaToolConfig::new(temp.path())
+        .with_python_executable(&python)
+        .with_execution_mode(FridaExecutionMode::CleanEnvProcess)
+        .with_allowed_env(env)
+        .with_attach_target(
+            FridaAttachTargetRule::new("local_target")
+                .with_device("local")
+                .with_process_name("target_app")
+                .with_executable_path("/workspace/target_app")
+                .with_uid(1000),
+        )
+        .with_attach_target(
+            FridaAttachTargetRule::new("remote_target")
+                .with_device(remote_dev)
+                .with_process_name("target_app")
+                .with_executable_path("/workspace/target_app")
+                .with_uid(1000),
+        );
+    let tool = FridaTool::new(config);
+
+    let session_a = SessionId::new(101);
+    let session_b = SessionId::new(202);
+    let make_inv = |owner: SessionId, args: Value, grants: Vec<CapabilitySpec>| ToolInvocation {
+        logical_call_id: LogicalCallId::initial(),
+        tool_id: FRIDA_TOOL_ID.to_owned(),
+        arguments_json: args,
+        session_id: owner,
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: grants,
+    };
+    let make_ctx = || ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("multi-worker real test")),
+        progress: ProgressReporter::noop(LogicalCallId::initial()),
+        cancel: CancelSignal::never(),
+        earlier_settled: EarlierSettled::default(),
+    };
+
+    let local_grants = vec![
+        CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).unwrap(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        },
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![
+                ResourceHandleId::new(FRIDA_WORKER_HANDLE).unwrap(),
+                ResourceHandleId::new(FRIDA_EXEC_HANDLE).unwrap(),
+                frida_attach_handle("local_target").unwrap(),
+            ],
+            allow_network: false,
+        },
+    ];
+    let remote_grants = vec![
+        CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).unwrap(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        },
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![
+                ResourceHandleId::new(FRIDA_WORKER_HANDLE).unwrap(),
+                ResourceHandleId::new(FRIDA_EXEC_HANDLE).unwrap(),
+                frida_attach_handle("remote_target").unwrap(),
+            ],
+            allow_network: false,
+        },
+        CapabilitySpec::NetworkConnect {
+            origin: remote_origin.to_owned(),
+            protocol: NetworkProtocol::Tcp,
+            redirect_policy: RedirectPolicy::DenyAll,
+        },
+    ];
+
+    // 1. Session A attaches on `local_transport`, Session B attaches on `remote_transports`.
+    let attach_a = tool
+        .execute(
+            make_inv(
+                session_a,
+                json!({ "action": "attach", "device": "local", "pid": 42420 }),
+                local_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap();
+    let sid_a = attach_a
+        .details_json
+        .get("session")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    let attach_b = tool
+        .execute(
+            make_inv(
+                session_b,
+                json!({ "action": "attach", "device": remote_dev, "pid": 42420 }),
+                remote_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap();
+    let sid_b = attach_b
+        .details_json
+        .get("session")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    // Globally unique generation-prefixed IDs MUST NEVER collide across workers!
+    assert_ne!(
+        sid_a, sid_b,
+        "local and remote workers must emit globally unique session IDs"
+    );
+    assert!(sid_a.starts_with("session-g"), "got {sid_a}");
+    assert!(sid_b.starts_with("session-g"), "got {sid_b}");
+
+    // Load scripts in both sessions and verify unique script IDs.
+    let load_a = tool
+        .execute(
+            make_inv(
+                session_a,
+                json!({ "action": "load", "session": sid_a, "source": "send('a');" }),
+                local_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap();
+    let script_a = load_a
+        .details_json
+        .get("script")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    let load_b = tool
+        .execute(
+            make_inv(
+                session_b,
+                json!({ "action": "load", "session": sid_b, "source": "send('b');" }),
+                remote_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap();
+    let script_b = load_b
+        .details_json
+        .get("script")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    assert_ne!(script_a, script_b);
+
+    // 2. Per-scope `sessions` snapshot isolation: neither owner sees the other's session or script.
+    let local_snap = tool
+        .execute(
+            make_inv(
+                session_a,
+                json!({ "action": "sessions" }),
+                local_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap();
+    let local_snapshot_text = local_snap.details_json.to_string();
+    assert!(local_snapshot_text.contains(&sid_a));
+    assert!(local_snapshot_text.contains(&script_a));
+    assert!(!local_snapshot_text.contains(&sid_b));
+    assert!(!local_snapshot_text.contains(&script_b));
+
+    let remote_snap = tool
+        .execute(
+            make_inv(
+                session_b,
+                json!({ "action": "sessions" }),
+                remote_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap();
+    let remote_snapshot_text = remote_snap.details_json.to_string();
+    assert!(remote_snapshot_text.contains(&sid_b));
+    assert!(remote_snapshot_text.contains(&script_b));
+    assert!(!remote_snapshot_text.contains(&sid_a));
+    assert!(!remote_snapshot_text.contains(&script_a));
+
+    // 3. Session B's `stop` MUST fail closed (`ForeignOwnerConflict`) because Session A's local
+    //    session is still active — never destroying Session A's local worker!
+    let stop_b = tool
+        .execute(
+            make_inv(
+                session_b,
+                json!({ "action": "stop" }),
+                remote_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stop_b, SdkError::CapabilityDenied(_)));
+
+    // 4. Session A's local session remains alive and readable!
+    let read_a = tool
+        .execute(
+            make_inv(
+                session_a,
+                json!({ "action": "read", "session": sid_a, "target": "0x1000", "size": 4 }),
+                local_grants,
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_a.details_json.pointer("/read/size"), Some(&json!(4)));
+
+    tool.shutdown_all().await.unwrap();
+}

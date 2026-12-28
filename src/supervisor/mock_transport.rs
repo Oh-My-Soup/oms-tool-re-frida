@@ -1,6 +1,8 @@
 //! Deterministic in-memory mock implementation of [`crate::FridaWorkerTransport`] supporting all
-//! 27 Frida operations, simulated process memory (read/write/wildcard-pattern scan), scripts,
-//! hooks, bounded message ring buffer, and injectable latency or error faults.
+//! 27 Frida operations, `inspect_target`, simulated process memory (read/write/wildcard-pattern
+//! scan), pinned process identity & PID-reuse detection, suspended spawn cleanup tracking,
+//! monotonic worker generations, scripts, hooks, bounded message ring buffer, and injectable
+//! latency or error faults.
 
 mod ops;
 
@@ -15,9 +17,10 @@ use oms_sdk::{CancelSignal, Clock, FixedClock};
 use serde_json::{Value, json};
 
 use self::ops::{
-    encode_err, op_attach, op_call, op_detach, op_eval, op_exports, op_hook, op_hooks, op_kill,
-    op_load, op_messages, op_modules, op_ranges, op_read, op_resolve, op_resume, op_scan,
-    op_sessions, op_spawn, op_unhook, op_unload, op_write, require_live_session,
+    cleanup_pending_spawns, encode_err, op_attach, op_call, op_detach, op_eval, op_exports,
+    op_hook, op_hooks, op_inspect_target, op_kill, op_load, op_messages, op_modules, op_ranges,
+    op_read, op_resolve, op_resume, op_scan, op_sessions, op_spawn, op_unhook, op_unload, op_write,
+    require_live_session,
 };
 use crate::{
     error::FridaError,
@@ -40,6 +43,7 @@ pub struct RecordedWorkerRequest {
 #[derive(Debug, Clone)]
 pub(super) struct MockSessionState {
     pub(super) info: FridaSessionInfo,
+    pub(super) spawned: bool,
     pub(super) scripts: BTreeMap<String, MockScriptState>,
     pub(super) hooks: BTreeMap<String, FridaHookInfo>,
     pub(super) next_hook_id: u64,
@@ -55,6 +59,7 @@ pub(super) struct MockScriptState {
 #[derive(Debug)]
 pub(super) struct MockInner {
     pub(super) running: bool,
+    pub(super) generation: u64,
     pub(super) frida_version: String,
     pub(super) python: String,
     pub(super) devices: Vec<FridaDeviceInfo>,
@@ -75,6 +80,8 @@ pub(super) struct MockInner {
     pub(super) next_seq: u64,
     pub(super) next_id: u64,
     pub(super) next_spawn_pid: u32,
+    pub(super) next_attach_agent_installed: bool,
+    pub(super) killed_pids: Vec<u32>,
     pub(super) recorded: Vec<RecordedWorkerRequest>,
     pub(super) op_delay: BTreeMap<String, Duration>,
     pub(super) op_error: BTreeMap<String, String>,
@@ -135,6 +142,7 @@ impl Default for MockInner {
 
         Self {
             running: false,
+            generation: 0,
             frida_version: "17.17.0-mock".to_owned(),
             python: "/usr/bin/python3".to_owned(),
             devices: vec![
@@ -153,10 +161,16 @@ impl Default for MockInner {
                 FridaProcessInfo {
                     pid: 4242,
                     name: "target_app".to_owned(),
+                    executable_path: Some("/workspace/target_app".to_owned()),
+                    start_time: Some("2026-12-28T09:00:00Z".to_owned()),
+                    uid: Some(1000),
                 },
                 FridaProcessInfo {
                     pid: 8080,
                     name: "daemon_svc".to_owned(),
+                    executable_path: Some("/usr/sbin/daemon_svc".to_owned()),
+                    start_time: Some("2026-12-28T08:00:00Z".to_owned()),
+                    uid: Some(0),
                 },
             ],
             applications: vec![FridaApplicationInfo {
@@ -198,6 +212,8 @@ impl Default for MockInner {
             next_seq: 0,
             next_id: 0,
             next_spawn_pid: 9000,
+            next_attach_agent_installed: true,
+            killed_pids: Vec::new(),
             recorded: Vec::new(),
             op_delay: BTreeMap::new(),
             op_error: BTreeMap::new(),
@@ -238,6 +254,53 @@ impl MockFridaWorkerTransport {
         inner.memory.get(&base_address).cloned()
     }
 
+    /// Replace the mock process table (for testing target allowlists and PID reuse).
+    pub fn set_processes(&self, processes: Vec<FridaProcessInfo>) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.processes = processes;
+    }
+
+    /// Replace or insert a single mock process by PID (simulating PID reuse with a different
+    /// executable path or start time).
+    pub fn replace_process(&self, process: FridaProcessInfo) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = inner
+            .processes
+            .iter_mut()
+            .find(|proc_info| proc_info.pid == process.pid)
+        {
+            *existing = process;
+        } else {
+            inner.processes.push(process);
+        }
+    }
+
+    /// Configure whether future `attach` calls report `agentInstalled = true`.
+    pub fn set_next_attach_agent_installed(&self, installed: bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.next_attach_agent_installed = installed;
+    }
+
+    /// Simulate a worker crash and restart with a bumped monotonic generation.
+    pub fn simulate_worker_restart(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        cleanup_pending_spawns(&mut inner);
+        inner.sessions.clear();
+        inner.script_owner.clear();
+        inner.next_id = 0;
+        inner.generation = inner.generation.saturating_add(1);
+        inner.running = true;
+    }
+
+    /// Return all PIDs killed by `kill`, `detach` of suspended spawns, or `shutdown`.
+    pub fn killed_pids(&self) -> Vec<u32> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .killed_pids
+            .clone()
+    }
+
     /// Configure the maximum buffered message ring capacity on the mock worker.
     pub fn set_max_buffered_messages(&self, cap: usize) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -257,16 +320,28 @@ impl MockFridaWorkerTransport {
         push_message_locked(&mut inner, kind, session.into(), script, payload, data)
     }
 
-    /// Inject an artificial latency on `op` to test RPC deadlines and cooperative cancellation.
+    /// Inject an artificial latency on `op` to test RPC deadlines, concurrency, and cancellation.
     pub fn set_op_delay(&self, op: impl Into<String>, delay: Duration) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.op_delay.insert(op.into(), delay);
+    }
+
+    /// Clear any injected latency on `op`.
+    pub fn clear_op_delay(&self, op: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.op_delay.remove(op);
     }
 
     /// Inject a worker operational failure on `op`.
     pub fn set_op_error(&self, op: impl Into<String>, message: impl Into<String>) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.op_error.insert(op.into(), message.into());
+    }
+
+    /// Clear any injected worker operational failure on `op`.
+    pub fn clear_op_error(&self, op: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.op_error.remove(op);
     }
 
     /// Return all RPC requests observed by this transport in invocation order.
@@ -322,6 +397,7 @@ impl MockFridaWorkerTransport {
             "applications" => {
                 serde_json::to_value(&inner.applications).map_err(|error| encode_err(&error))
             }
+            "inspect_target" => op_inspect_target(&inner, params),
             "attach" => op_attach(&mut inner, params),
             "spawn" => op_spawn(&mut inner, params),
             "resume" => op_resume(&mut inner, params),
@@ -349,6 +425,7 @@ impl MockFridaWorkerTransport {
             "unhook" => op_unhook(&mut inner, params),
             "hooks" => op_hooks(&inner, params),
             "shutdown" => {
+                cleanup_pending_spawns(&mut inner);
                 inner.running = false;
                 inner.sessions.clear();
                 inner.script_owner.clear();
@@ -374,7 +451,10 @@ impl FridaWorkerTransport for MockFridaWorkerTransport {
             ));
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.running = true;
+        if !inner.running {
+            inner.running = true;
+            inner.generation = inner.generation.saturating_add(1);
+        }
         Ok(WorkerReadyInfo {
             protocol: FRIDA_PROTOCOL_VERSION,
             frida_version: inner.frida_version.clone(),
@@ -422,6 +502,7 @@ impl FridaWorkerTransport for MockFridaWorkerTransport {
 
     async fn shutdown(&self, _timeout: Duration) -> Result<(), FridaError> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        cleanup_pending_spawns(&mut inner);
         inner.running = false;
         inner.sessions.clear();
         inner.script_owner.clear();
@@ -432,6 +513,7 @@ impl FridaWorkerTransport for MockFridaWorkerTransport {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         FridaWorkerLiveState {
             running: inner.running,
+            generation: inner.generation,
             frida_version: Some(inner.frida_version.clone()),
             python: Some(inner.python.clone()),
             events_seen: inner.next_seq,

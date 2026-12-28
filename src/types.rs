@@ -18,6 +18,12 @@ pub const FRIDA_WORKER_HANDLE: &str = "frida-worker";
 /// memory writes, process spawn/attach/kill, and lifecycle control (`SchedulingClass::Exec`).
 pub const FRIDA_EXEC_HANDLE: &str = "frida-exec";
 
+/// Prefix for target-bound attach capability handles (`frida-attach:<target_id>`).
+pub const FRIDA_ATTACH_HANDLE_PREFIX: &str = "frida-attach:";
+
+/// Prefix for target-bound kill capability handles (`frida-kill:<target_id>`).
+pub const FRIDA_KILL_HANDLE_PREFIX: &str = "frida-kill:";
+
 /// Default per-operation RPC timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
@@ -101,6 +107,30 @@ pub const MAX_IDENTIFIER_BYTES: usize = 512;
 
 /// Maximum length of a memory scan pattern string.
 pub const MAX_SCAN_PATTERN_BYTES: usize = 1_024;
+
+/// Maximum number of JSON RPC `call_args` forwarded to a script export (`CS-37`).
+pub const MAX_CALL_ARGS: usize = 32;
+
+/// Maximum serialized UTF-8 byte size of `call_args` (`CS-37`).
+pub const MAX_CALL_ARGS_BYTES: usize = 64 * 1024;
+
+/// Maximum JSON nesting depth permitted inside `call_args` (`CS-37`).
+pub const MAX_CALL_ARG_DEPTH: usize = 16;
+
+/// Maximum UTF-8 byte length read for a single hooked string argument (`CS-37`).
+pub const MAX_HOOK_STRING_BYTES: usize = 512;
+
+/// Maximum UTF-8 byte length of a single error message crossing the tool boundary (`CS-37`).
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// Maximum UTF-8 byte length of a single worker-buffered asynchronous message (`CS-37`).
+pub const MAX_SINGLE_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Maximum raw binary byte length attached to a single asynchronous message (`CS-37`).
+pub const MAX_MESSAGE_DATA_BYTES: usize = 32 * 1024;
+
+/// Maximum raw byte length decoded from one spawned-process stdio chunk (`CS-37`).
+pub const MAX_OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
 
 /// All 27 supported actions of the `frida` live dynamic instrumentation tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -333,6 +363,9 @@ pub struct FridaToolInput {
     pub pid: Option<u32>,
     #[serde(default)]
     pub name: Option<String>,
+    /// Optional explicit allowlist target rule identifier bound on `attach`.
+    #[serde(default)]
+    pub target_id: Option<String>,
     #[serde(default)]
     pub program: Option<String>,
     #[serde(default)]
@@ -399,11 +432,33 @@ pub struct FridaDeviceInfo {
     pub kind: String,
 }
 
+/// Stable target process identity pinned at attach/spawn time and verified before every
+/// lifecycle operation (`resume` / `kill`) to prevent numeric-PID reuse attacks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FridaProcessIdentity {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+}
+
 /// One process enumerated on a Frida device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FridaProcessInfo {
     pub pid: u32,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
 }
 
 /// One installed application enumerated on a Frida device.
@@ -430,6 +485,12 @@ pub struct FridaSessionInfo {
     pub detached: Option<String>,
     #[serde(default)]
     pub pending_resume: bool,
+    #[serde(default)]
+    pub agent_installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_identity: Option<FridaProcessIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// Loaded JavaScript agent metadata.
@@ -595,6 +656,8 @@ pub struct WorkerReadyInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FridaWorkerLiveState {
     pub running: bool,
+    #[serde(default)]
+    pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frida_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

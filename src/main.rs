@@ -121,7 +121,7 @@ where
             );
         } else if arg == "--confined" {
             confined = true;
-        } else if arg == "--unconfined" {
+        } else if arg == "--unconfined" || arg == "--privileged-service" {
             unconfined = true;
         } else {
             return Err(format!("unknown argument `{arg}`"));
@@ -129,7 +129,9 @@ where
     }
 
     if confined && unconfined {
-        return Err("--confined and --unconfined cannot be used together".to_owned());
+        return Err(
+            "--confined cannot be combined with --unconfined or --privileged-service".to_owned(),
+        );
     }
 
     let workspace_dir = workspace_dir

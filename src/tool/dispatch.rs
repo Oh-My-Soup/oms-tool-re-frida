@@ -4,19 +4,19 @@
 
 use std::time::Duration;
 
-use oms_contracts::{ContentBlock, SessionId, ToolOutput};
+use oms_contracts::{AuthorizationBinding, CapabilitySpec, ContentBlock, SessionId, ToolOutput};
 use oms_sdk::CancelSignal;
 use serde_json::{Map, Value, json};
 
 use crate::{
     error::FridaError,
     policy::{
-        FridaActionClassification, FridaToolConfig, FridaWorkspacePolicy, validate_spawn_args,
-        validate_spawn_env,
+        FridaActionClassification, FridaToolConfig, FridaWorkspacePolicy, frida_spawn_target_id,
+        is_local_device, validate_spawn_args, validate_spawn_env,
     },
     supervisor::{
-        DrainMessagesParams, FridaWorkerSupervisor, InstallHookParams, ModuleQueryParams,
-        ScanMemoryParams, SpawnProcessParams,
+        AttachProcessParams, DrainMessagesParams, FridaWorkerSupervisor, InstallHookParams,
+        ModuleQueryParams, ScanMemoryParams, SpawnProcessParams, WorkerScope,
     },
     tool::render::{
         finalize_inline_output, format_applications, format_devices, format_exports, format_hooks,
@@ -35,6 +35,9 @@ pub(super) struct DispatchContext<'a> {
     pub(super) timeout: Duration,
     pub(super) cancel: &'a CancelSignal,
     pub(super) script_read_limit: usize,
+    pub(super) granted_capabilities: &'a [CapabilitySpec],
+    pub(super) binding: Option<&'a AuthorizationBinding>,
+    pub(super) effective_scope: WorkerScope,
 }
 
 /// Execute a validated, capability-authorized [`FridaToolInput`] against `ctx.supervisor`.
@@ -51,6 +54,9 @@ pub(super) async fn dispatch_action(
         timeout,
         cancel,
         script_read_limit,
+        granted_capabilities,
+        binding,
+        effective_scope,
     } = ctx;
     if let Some(ref raw_python) = input.python {
         let _validated = workspace.validate_python_override(
@@ -77,11 +83,14 @@ pub(super) async fn dispatch_action(
         return Ok(build_output(
             "Frida worker stopped; all owned sessions detached.",
             details,
-            config.max_inline_output_bytes,
+            config,
+            false,
         ));
     }
 
-    let ready = supervisor.ensure_started(cancel).await?;
+    let (ready, _) = supervisor
+        .ensure_started_for_scope(&effective_scope, cancel)
+        .await?;
     details.insert("fridaVersion".to_owned(), json!(ready.frida_version));
 
     match input.action {
@@ -92,13 +101,14 @@ pub(super) async fn dispatch_action(
                 "devices".to_owned(),
                 serde_json::to_value(devices).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Processes => {
             let all = supervisor
                 .processes(
                     input.device.as_deref(),
                     input.filter.as_deref(),
+                    input.limit,
                     timeout,
                     cancel,
                 )
@@ -111,11 +121,11 @@ pub(super) async fn dispatch_action(
                 serde_json::to_value(&capped).map_err(|error| encode_err(&error))?,
             );
             details.insert("total".to_owned(), json!(total));
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Applications => {
             let apps = supervisor
-                .applications(input.device.as_deref(), timeout, cancel)
+                .applications(input.device.as_deref(), input.limit, timeout, cancel)
                 .await?;
             let needle = input
                 .filter
@@ -139,15 +149,20 @@ pub(super) async fn dispatch_action(
                 "applications".to_owned(),
                 serde_json::to_value(&capped).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Attach => {
             let info = supervisor
                 .attach(
                     caller,
-                    input.device.as_deref(),
-                    input.pid,
-                    input.name.as_deref(),
+                    AttachProcessParams {
+                        device: input.device.as_deref(),
+                        pid: input.pid,
+                        name: input.name.as_deref(),
+                        target_id: input.target_id.as_deref(),
+                        granted_capabilities,
+                        binding,
+                    },
                     timeout,
                     cancel,
                 )
@@ -162,12 +177,20 @@ pub(super) async fn dispatch_action(
                 "sessionInfo".to_owned(),
                 serde_json::to_value(&info).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Spawn => {
             let raw_program = required_str(input.program.as_deref(), "spawn requires `program`")?;
             let safe_program =
                 workspace.validate_spawn_program(input.device.as_deref(), raw_program)?;
+            let target_key = if is_local_device(input.device.as_deref()) {
+                workspace
+                    .relative_resource_path(raw_program)
+                    .map_or_else(|_| safe_program.clone(), |rel| rel.as_str().to_owned())
+            } else {
+                safe_program.clone()
+            };
+            let target_id = frida_spawn_target_id(input.device.as_deref(), &target_key);
             if let Some(ref args) = input.args {
                 validate_spawn_args(args)?;
             }
@@ -186,6 +209,7 @@ pub(super) async fn dispatch_action(
                     SpawnProcessParams {
                         device: input.device.clone(),
                         program: safe_program,
+                        target_id,
                         args: input.args.clone(),
                         cwd: safe_cwd,
                         env: input.env.clone(),
@@ -203,7 +227,7 @@ pub(super) async fn dispatch_action(
                 "sessionInfo".to_owned(),
                 serde_json::to_value(&info).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Resume => {
             let sid = required_str(input.session.as_deref(), "resume requires `session`")?;
@@ -214,7 +238,7 @@ pub(super) async fn dispatch_action(
                 "sessionInfo".to_owned(),
                 serde_json::to_value(&info).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Kill => {
             let sid = required_str(input.session.as_deref(), "kill requires `session`")?;
@@ -222,14 +246,14 @@ pub(super) async fn dispatch_action(
             let text = format!("Killed pid {killed_pid}.");
             details.insert("session".to_owned(), json!(sid));
             details.insert("killed".to_owned(), json!(killed_pid));
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Detach => {
             let sid = required_str(input.session.as_deref(), "detach requires `session`")?;
             let detached = supervisor.detach(caller, sid, timeout, cancel).await?;
             let text = format!("Detached {detached}.");
             details.insert("session".to_owned(), json!(detached));
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Sessions => {
             let snapshot = supervisor.sessions(caller, timeout, cancel).await?;
@@ -238,7 +262,7 @@ pub(super) async fn dispatch_action(
                 "snapshot".to_owned(),
                 serde_json::to_value(&snapshot).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Load => {
             let sid = required_str(input.session.as_deref(), "load requires `session`")?;
@@ -257,7 +281,7 @@ pub(super) async fn dispatch_action(
             );
             details.insert("session".to_owned(), json!(loaded.session));
             details.insert("script".to_owned(), json!(loaded.id));
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Unload => {
             let script_id = required_str(input.script.as_deref(), "unload requires `script`")?;
@@ -266,7 +290,7 @@ pub(super) async fn dispatch_action(
                 .await?;
             let text = format!("Unloaded script {unloaded}.");
             details.insert("script".to_owned(), json!(unloaded));
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Call => {
             let script_id = required_str(input.script.as_deref(), "call requires `script`")?;
@@ -285,7 +309,7 @@ pub(super) async fn dispatch_action(
             let text = stringify_json(&redacted);
             details.insert("script".to_owned(), json!(script_id));
             details.insert("value".to_owned(), redacted);
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Eval => {
             let sid = required_str(input.session.as_deref(), "eval requires `session`")?;
@@ -302,7 +326,7 @@ pub(super) async fn dispatch_action(
             let text = stringify_json(&redacted);
             details.insert("session".to_owned(), json!(sid));
             details.insert("value".to_owned(), redacted);
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Messages => {
             let mut drained = supervisor
@@ -333,7 +357,7 @@ pub(super) async fn dispatch_action(
             );
             details.insert("cursor".to_owned(), json!(drained.cursor));
             details.insert("dropped".to_owned(), json!(drained.dropped));
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Modules => {
             let sid = required_str(input.session.as_deref(), "modules requires `session`")?;
@@ -353,7 +377,7 @@ pub(super) async fn dispatch_action(
                 "modules".to_owned(),
                 serde_json::to_value(&modules).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Exports => {
             let sid = required_str(input.session.as_deref(), "exports requires `session`")?;
@@ -377,7 +401,7 @@ pub(super) async fn dispatch_action(
                 "exports".to_owned(),
                 serde_json::to_value(&rows).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Symbols => {
             let sid = required_str(input.session.as_deref(), "symbols requires `session`")?;
@@ -401,7 +425,7 @@ pub(super) async fn dispatch_action(
                 "exports".to_owned(),
                 serde_json::to_value(&rows).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Ranges => {
             let sid = required_str(input.session.as_deref(), "ranges requires `session`")?;
@@ -421,7 +445,7 @@ pub(super) async fn dispatch_action(
                 "ranges".to_owned(),
                 serde_json::to_value(&ranges).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Threads => {
             let sid = required_str(input.session.as_deref(), "threads requires `session`")?;
@@ -432,7 +456,7 @@ pub(super) async fn dispatch_action(
                 "threads".to_owned(),
                 serde_json::to_value(&threads).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Resolve => {
             let sid = required_str(input.session.as_deref(), "resolve requires `session`")?;
@@ -450,7 +474,7 @@ pub(super) async fn dispatch_action(
                 "value".to_owned(),
                 serde_json::to_value(&resolved).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Read => {
             let sid = required_str(input.session.as_deref(), "read requires `session`")?;
@@ -474,7 +498,7 @@ pub(super) async fn dispatch_action(
                     "redacted_bytes": redacted.redacted_bytes,
                 }),
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Write => {
             let sid = required_str(input.session.as_deref(), "write requires `session`")?;
@@ -487,7 +511,7 @@ pub(super) async fn dispatch_action(
             details.insert("session".to_owned(), json!(sid));
             details.insert("address".to_owned(), json!(written.address));
             details.insert("size".to_owned(), json!(written.size));
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Scan => {
             let sid = required_str(input.session.as_deref(), "scan requires `session`")?;
@@ -516,7 +540,7 @@ pub(super) async fn dispatch_action(
                 "matches".to_owned(),
                 serde_json::to_value(&matches).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Hook => {
             let sid = required_str(input.session.as_deref(), "hook requires `session`")?;
@@ -549,7 +573,7 @@ pub(super) async fn dispatch_action(
                 "hook".to_owned(),
                 serde_json::to_value(&hook).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Unhook => {
             let sid = required_str(input.session.as_deref(), "unhook requires `session`")?;
@@ -560,7 +584,7 @@ pub(super) async fn dispatch_action(
             let text = format!("Detached hook {detached}.");
             details.insert("session".to_owned(), json!(sid));
             details.insert("hook".to_owned(), json!(detached));
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, false))
         }
         FridaAction::Hooks => {
             let sid = required_str(input.session.as_deref(), "hooks requires `session`")?;
@@ -571,12 +595,13 @@ pub(super) async fn dispatch_action(
                 "hooks".to_owned(),
                 serde_json::to_value(&hooks).map_err(|error| encode_err(&error))?,
             );
-            Ok(build_output(&text, details, config.max_inline_output_bytes))
+            Ok(build_output(&text, details, config, true))
         }
         FridaAction::Stop => Ok(build_output(
             "Frida worker stopped; all owned sessions detached.",
             details,
-            config.max_inline_output_bytes,
+            config,
+            false,
         )),
     }
 }
@@ -627,15 +652,27 @@ fn apply_limit<T>(mut rows: Vec<T>, limit: Option<usize>) -> Vec<T> {
 fn build_output(
     text: &str,
     mut details: Map<String, Value>,
-    max_inline_bytes: usize,
+    config: &FridaToolConfig,
+    redact_surface: bool,
 ) -> ToolOutput {
-    let (bounded_text, truncated) = finalize_inline_output(text, max_inline_bytes);
+    let scrubbed_text = if redact_surface {
+        config.redactor.redact_text(text)
+    } else {
+        text.to_owned()
+    };
+    let (bounded_text, truncated) =
+        finalize_inline_output(&scrubbed_text, config.max_inline_output_bytes);
     if truncated {
         details.insert("truncated".to_owned(), json!(true));
     }
+    let details_json = if redact_surface {
+        config.redactor.redact_json_value(&Value::Object(details))
+    } else {
+        Value::Object(details)
+    };
     ToolOutput {
         content_blocks: vec![ContentBlock::Text { text: bounded_text }],
-        details_json: Value::Object(details),
+        details_json,
         is_error: false,
         artifacts: Vec::new(),
     }

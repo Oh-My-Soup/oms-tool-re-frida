@@ -24,13 +24,14 @@ use oms_sdk::{
     Tool, ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_re_frida::{
-    ConfinedStdioWorkerTransport, FRIDA_CRITICAL_ACTIONS, FRIDA_EXEC_HANDLE,
-    FRIDA_READONLY_ACTIONS, FRIDA_TOOL_ID, FRIDA_WORKER_HANDLE, FridaAction, FridaExecutionMode,
+    AttachProcessParams, ConfinedStdioWorkerTransport, FRIDA_CRITICAL_ACTIONS, FRIDA_EXEC_HANDLE,
+    FRIDA_READONLY_ACTIONS, FRIDA_TOOL_ID, FRIDA_WORKER_HANDLE, FridaAction, FridaAttachTargetRule,
     FridaMemoryRead, FridaMessageKind, FridaTool, FridaToolConfig, FridaWorkerSupervisor,
     FridaWorkerTransport, HARD_MAX_READ_BYTES, MODULE_ID, MODULE_VERSION, MemoryRedactor,
     MockFridaWorkerTransport, REDACTED_PLACEHOLDER, StdioWorkerConfig, WORKSPACE_ROOT_HANDLE,
     build_rpc_server, build_worker_confinement_policy, classify_frida_action,
-    default_sanitized_frida_env, module_manifest_toml,
+    default_sanitized_frida_env, frida_attach_handle, frida_kill_handle, frida_spawn_target_id,
+    module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
@@ -38,6 +39,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn full_exec_grants(allow_network: bool) -> Vec<CapabilitySpec> {
+    let spawn_sample_id = frida_spawn_target_id(None, "sample_target");
     vec![
         CapabilitySpec::FsRead {
             root_handle: ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).unwrap(),
@@ -53,10 +55,31 @@ fn full_exec_grants(allow_network: bool) -> Vec<CapabilitySpec> {
             allowed_program_handles: vec![
                 ResourceHandleId::new(FRIDA_WORKER_HANDLE).unwrap(),
                 ResourceHandleId::new(FRIDA_EXEC_HANDLE).unwrap(),
+                frida_attach_handle("target_app").unwrap(),
+                frida_attach_handle("daemon_svc").unwrap(),
+                frida_kill_handle("target_app").unwrap(),
+                frida_kill_handle(&spawn_sample_id).unwrap(),
             ],
             allow_network,
         },
     ]
+}
+
+fn fixture_attach_rules(config: FridaToolConfig) -> FridaToolConfig {
+    config
+        .with_attach_target(
+            FridaAttachTargetRule::new("target_app")
+                .with_process_name("target_app")
+                .with_executable_path("/workspace/target_app")
+                .with_uid(1000)
+                .with_allow_kill(true),
+        )
+        .with_attach_target(
+            FridaAttachTargetRule::new("daemon_svc")
+                .with_process_name("daemon_svc")
+                .with_executable_path("/usr/sbin/daemon_svc")
+                .with_uid(0),
+        )
 }
 
 fn readonly_grants(allow_network: bool) -> Vec<CapabilitySpec> {
@@ -117,7 +140,7 @@ fn first_text(output: &oms_contracts::ToolOutput) -> &str {
 
 fn make_mock_tool(workspace: &Path) -> (FridaTool, Arc<MockFridaWorkerTransport>) {
     let mock = Arc::new(MockFridaWorkerTransport::new());
-    let config = FridaToolConfig::new(workspace).with_transport(mock.clone());
+    let config = fixture_attach_rules(FridaToolConfig::new(workspace).with_transport(mock.clone()));
     let tool = FridaTool::new(config);
     (tool, mock)
 }
@@ -824,9 +847,11 @@ async fn memory_dump_and_message_redaction_scrubs_secrets_in_hex_ascii_and_json(
     );
     mock.set_memory(0x2000, mem_payload.as_bytes().to_vec());
 
-    let config = FridaToolConfig::new(temp.path())
-        .with_transport(mock.clone())
-        .with_redacted_secrets([custom_secret]);
+    let config = fixture_attach_rules(
+        FridaToolConfig::new(temp.path())
+            .with_transport(mock.clone())
+            .with_redacted_secrets([custom_secret]),
+    );
     let tool = FridaTool::new(config);
     let caller = SessionId::new(1);
     let grants = full_exec_grants(false);
@@ -939,13 +964,15 @@ async fn resource_caps_and_rpc_deadlines_enforce_bounds_timeout_and_cancellation
     let mock = Arc::new(MockFridaWorkerTransport::new());
     mock.set_max_buffered_messages(2);
 
-    let config = FridaToolConfig::new(temp.path())
-        .with_transport(mock.clone())
-        .with_max_read_bytes(16)
-        .with_max_scan_bytes(32)
-        .with_max_write_bytes(8)
-        .with_max_active_sessions(1)
-        .with_request_timeout(Duration::from_millis(80));
+    let config = fixture_attach_rules(
+        FridaToolConfig::new(temp.path())
+            .with_transport(mock.clone())
+            .with_max_read_bytes(16)
+            .with_max_scan_bytes(32)
+            .with_max_write_bytes(8)
+            .with_max_active_sessions(1)
+            .with_request_timeout(Duration::from_millis(80)),
+    );
     let tool = FridaTool::new(config);
     let caller = SessionId::new(1);
     let grants = full_exec_grants(false);
@@ -1142,17 +1169,14 @@ async fn confined_stdio_transport_speaks_ndjson_handles_events_and_enforces_fram
         }
     });
 
-    let stdio_cfg = StdioWorkerConfig {
-        workspace_dir: temp.path().to_path_buf(),
-        python_executable: None,
-        execution_mode: FridaExecutionMode::OsConfined,
-        authorization_domain_id: "oms/tool-re-frida-test".to_owned(),
-        allowed_env: default_sanitized_frida_env(temp.path()),
-        max_frame_bytes: 2048,
-        max_buffered_messages: 16,
-        max_buffered_event_bytes: 16 * 1024,
-        allow_network: false,
-    };
+    let mut stdio_cfg = StdioWorkerConfig::minimal(
+        temp.path().to_path_buf(),
+        "oms/tool-re-frida-test",
+        default_sanitized_frida_env(temp.path()),
+        2048,
+    );
+    stdio_cfg.max_buffered_messages = 16;
+    stdio_cfg.max_buffered_event_bytes = 16 * 1024;
 
     let transport = Arc::new(
         ConfinedStdioWorkerTransport::from_connected_streams(
@@ -1795,6 +1819,20 @@ async fn worker_retirement_and_malformed_handshake_clear_ownership_and_reap_clea
                     });
                     let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
                 }
+                "inspect_target" => {
+                    let reply = json!({
+                        "id": id,
+                        "ok": true,
+                        "result": [{
+                            "pid": 4242,
+                            "name": "target_app",
+                            "executablePath": "/workspace/target_app",
+                            "startTime": "2026-12-28T09:00:00Z",
+                            "uid": 1000
+                        }]
+                    });
+                    let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                }
                 "attach" => {
                     let reply = json!({
                         "id": id,
@@ -1805,7 +1843,15 @@ async fn worker_retirement_and_malformed_handshake_clear_ownership_and_reap_clea
                             "name": "target_app",
                             "device": "local",
                             "scripts": [],
-                            "pendingResume": false
+                            "pendingResume": false,
+                            "agentInstalled": true,
+                            "processIdentity": {
+                                "pid": 4242,
+                                "name": "target_app",
+                                "executablePath": "/workspace/target_app",
+                                "startTime": "2026-12-28T09:00:00Z",
+                                "uid": 1000
+                            }
                         }
                     });
                     let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
@@ -1836,17 +1882,14 @@ async fn worker_retirement_and_malformed_handshake_clear_ownership_and_reap_clea
         }
     });
 
-    let stdio_cfg = StdioWorkerConfig {
-        workspace_dir: temp.path().to_path_buf(),
-        python_executable: None,
-        execution_mode: FridaExecutionMode::OsConfined,
-        authorization_domain_id: "oms/tool-re-frida-retire-test".to_owned(),
-        allowed_env: default_sanitized_frida_env(temp.path()),
-        max_frame_bytes: 64 * 1024,
-        max_buffered_messages: 16,
-        max_buffered_event_bytes: 16 * 1024,
-        allow_network: false,
-    };
+    let mut stdio_cfg = StdioWorkerConfig::minimal(
+        temp.path().to_path_buf(),
+        "oms/tool-re-frida-retire-test",
+        default_sanitized_frida_env(temp.path()),
+        64 * 1024,
+    );
+    stdio_cfg.max_buffered_messages = 16;
+    stdio_cfg.max_buffered_event_bytes = 16 * 1024;
     let transport = Arc::new(
         ConfinedStdioWorkerTransport::from_connected_streams(
             stdio_cfg.clone(),
@@ -1859,17 +1902,24 @@ async fn worker_retirement_and_malformed_handshake_clear_ownership_and_reap_clea
         .unwrap(),
     );
 
-    let config = FridaToolConfig::new(temp.path()).with_max_active_sessions(1);
+    let config =
+        fixture_attach_rules(FridaToolConfig::new(temp.path()).with_max_active_sessions(1));
     let supervisor = FridaWorkerSupervisor::with_transport(config, transport.clone());
     let owner = SessionId::new(1);
     let other = SessionId::new(2);
+    let grants = full_exec_grants(false);
 
     let attached = supervisor
         .attach(
             owner,
-            None,
-            Some(4242),
-            None,
+            AttachProcessParams {
+                device: None,
+                pid: Some(4242),
+                name: None,
+                target_id: None,
+                granted_capabilities: &grants,
+                binding: None,
+            },
             Duration::from_secs(5),
             &CancelSignal::never(),
         )

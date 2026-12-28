@@ -1,11 +1,16 @@
-//! NDJSON worker wire framing, bounded line reading, and bounded event ring buffer (`CS-37`).
+//! NDJSON worker wire framing, bounded line reading, handshake validation, and bounded event
+//! ring buffer (`CS-37`).
 
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
-use crate::{error::FridaError, types::FridaMessageRecord};
+use crate::{
+    error::FridaError,
+    types::{FridaMessageRecord, WorkerReadyInfo},
+    worker_script::{FRIDA_PROTOCOL_VERSION, MIN_SUPPORTED_FRIDA_MAJOR},
+};
 
 /// Outbound JSON-RPC request frame sent to the Frida stdio worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,6 +52,100 @@ impl WorkerRequestFrame {
         bytes.push(b'\n');
         Ok(bytes)
     }
+
+    /// Encode this frame while enforcing `max_bytes` BEFORE allocating an unbounded outbound
+    /// buffer (`CS-37`).
+    pub fn encode_ndjson_line_bounded(&self, max_bytes: usize) -> Result<Vec<u8>, FridaError> {
+        let cap = max_bytes.max(128);
+        let mut writer = BoundedByteWriter::new(cap);
+        serde_json::to_writer(&mut writer, self).map_err(|error| {
+            if writer.overflowed {
+                FridaError::LimitExceeded(format!(
+                    "outbound worker request frame exceeded {cap} byte cap"
+                ))
+            } else {
+                FridaError::WorkerProtocol(format!("failed serializing worker request: {error}"))
+            }
+        })?;
+        if writer.buf.len().saturating_add(1) > cap {
+            return Err(FridaError::LimitExceeded(format!(
+                "outbound worker request frame exceeded {cap} byte cap"
+            )));
+        }
+        writer.buf.push(b'\n');
+        Ok(writer.buf)
+    }
+}
+
+struct BoundedByteWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    overflowed: bool,
+}
+
+impl BoundedByteWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(max_bytes.min(4096)),
+            max_bytes,
+            overflowed: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedByteWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next_len = self.buf.len().checked_add(buf.len());
+        if next_len.is_none_or(|len| len > self.max_bytes) {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "frame size cap exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Validate worker startup handshake protocol version and Frida runtime compatibility.
+pub fn validate_worker_ready_info(ready: &WorkerReadyInfo) -> Result<(), FridaError> {
+    if ready.protocol != FRIDA_PROTOCOL_VERSION {
+        return Err(FridaError::WorkerProtocol(format!(
+            "unsupported Frida worker protocol version {} (expected {FRIDA_PROTOCOL_VERSION})",
+            ready.protocol
+        )));
+    }
+    let frida_ver = ready.frida_version.trim();
+    if frida_ver.is_empty()
+        || frida_ver.len() > 128
+        || frida_ver.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    {
+        return Err(FridaError::WorkerProtocol(
+            "worker handshake reported empty or malformed fridaVersion".to_owned(),
+        ));
+    }
+    let major_part = frida_ver.split('.').next().unwrap_or("");
+    let major: u32 = major_part.parse().map_err(|_| {
+        FridaError::WorkerProtocol(format!(
+            "worker handshake reported unparseable fridaVersion `{frida_ver}`"
+        ))
+    })?;
+    if major < MIN_SUPPORTED_FRIDA_MAJOR {
+        return Err(FridaError::WorkerProtocol(format!(
+            "unsupported Frida runtime version `{frida_ver}` (minimum major version {MIN_SUPPORTED_FRIDA_MAJOR})"
+        )));
+    }
+    if ready.python.trim().is_empty() || ready.executable.trim().is_empty() {
+        return Err(FridaError::WorkerProtocol(
+            "worker handshake missing Python version or executable path".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Decoded inbound frame emitted by the Frida stdio worker.
@@ -268,6 +367,43 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, FridaError::LimitExceeded(_)));
+    }
+
+    #[test]
+    fn bounded_outbound_encoder_rejects_oversized_request_before_full_allocation() {
+        let frame = WorkerRequestFrame::new(
+            "req-1",
+            "eval",
+            serde_json::json!({ "source": "a".repeat(2048) }),
+        )
+        .unwrap();
+        let err = frame.encode_ndjson_line_bounded(512).unwrap_err();
+        assert!(matches!(err, FridaError::LimitExceeded(_)));
+    }
+
+    #[test]
+    fn worker_ready_validation_rejects_incompatible_protocol_and_frida_major() {
+        let bad_proto = WorkerReadyInfo {
+            protocol: 99,
+            frida_version: "17.17.0".to_owned(),
+            python: "3.12.0".to_owned(),
+            executable: "/usr/bin/python3".to_owned(),
+        };
+        assert!(matches!(
+            validate_worker_ready_info(&bad_proto),
+            Err(FridaError::WorkerProtocol(_))
+        ));
+
+        let old_frida = WorkerReadyInfo {
+            protocol: FRIDA_PROTOCOL_VERSION,
+            frida_version: "16.5.9".to_owned(),
+            python: "3.12.0".to_owned(),
+            executable: "/usr/bin/python3".to_owned(),
+        };
+        assert!(matches!(
+            validate_worker_ready_info(&old_frida),
+            Err(FridaError::WorkerProtocol(_))
+        ));
     }
 
     #[test]

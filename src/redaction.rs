@@ -1,24 +1,36 @@
-//! Pre-output memory dump and text secret redaction (`CS-55`).
+//! Pre-output memory dump, JSON, text, and error secret redaction (`CS-55`).
 //!
-//! Scans raw target memory bytes, base64 binary message payloads, plain text, and structured
-//! JSON values for high-confidence credential/secret patterns as well as caller-registered
-//! literal secrets (at least [`MIN_REDACTED_KEY_BYTES`] bytes). Redacted spans in memory dumps
-//! are masked in both the hex column (`XX`) and the ASCII column (`*`) as well as in the
-//! serialized `details_json` hex string so secret bytes never leave the tool boundary.
+//! Scans raw target memory bytes, base64 binary message payloads, plain text, structured JSON
+//! values, and every error crossing the tool boundary for high-confidence credential/secret
+//! patterns as well as caller-registered literal secrets (at least [`MIN_REDACTED_KEY_BYTES`]
+//! bytes). Redacted spans in memory dumps are masked in both the hex column (`XX`) and the ASCII
+//! column (`*`) as well as in the serialized `details_json` hex string so secret bytes never
+//! leave the tool boundary.
+
+mod patterns;
 
 use std::ops::Range;
 
 use base64::Engine as _;
+use oms_sdk::{SdkError, sanitize_terminal_text};
 
-use crate::types::{FridaMemoryRead, FridaMessageRecord, HARD_MAX_READ_BYTES};
+use self::patterns::{
+    collect_auth_header_spans, collect_aws_key_spans, collect_jwt_spans, collect_kv_secret_spans,
+    collect_pem_spans, collect_prefixed_token_spans, collect_subslice_spans, is_sensitive_json_key,
+    merge_spans, redact_sensitive_json_value,
+};
+use crate::{
+    error::FridaError,
+    types::{FridaMemoryRead, FridaMessageRecord, HARD_MAX_READ_BYTES, MAX_ERROR_MESSAGE_BYTES},
+};
 
 /// Minimum literal secret length honored for literal redaction (`CS-55`).
 pub const MIN_REDACTED_KEY_BYTES: usize = 8;
 
-/// Replacement token inserted into redacted text and JSON strings.
+/// Replacement token inserted into redacted text, errors, and JSON strings.
 pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
 
-/// Deterministic memory-dump and text secret redactor (`CS-55`).
+/// Deterministic memory-dump, text, JSON, and error secret redactor (`CS-55`).
 #[derive(Debug, Clone, Default)]
 pub struct MemoryRedactor {
     literal_secrets: Vec<Vec<u8>>,
@@ -168,6 +180,131 @@ impl MemoryRedactor {
         output
     }
 
+    /// Redact secrets, strip ANSI/bidi control sequences, and bound error text length before
+    /// crossing the tool boundary (`CS-37`, `CS-55`).
+    pub fn redact_error_message(&self, raw: &str) -> String {
+        const SUFFIX: &str = "... [truncated]";
+        // Strip ANSI/bidi control sequences BEFORE secret scanning so escape sequences injected
+        // mid-token (e.g. `sk-\x1b[0mlive-...`) cannot evade pattern matching and reassemble.
+        let sanitized = sanitize_terminal_text(raw);
+        let scrubbed = sanitize_terminal_text(&self.redact_text(&sanitized));
+        if scrubbed.len() <= MAX_ERROR_MESSAGE_BYTES {
+            return scrubbed;
+        }
+        let budget = MAX_ERROR_MESSAGE_BYTES.saturating_sub(SUFFIX.len());
+        let mut end = 0usize;
+        for (byte_idx, ch) in scrubbed.char_indices() {
+            let next = byte_idx.saturating_add(ch.len_utf8());
+            if next > budget {
+                break;
+            }
+            end = next;
+        }
+        let mut bounded = String::with_capacity(end.saturating_add(SUFFIX.len()));
+        if let Some(prefix) = scrubbed.get(..end) {
+            bounded.push_str(prefix);
+        }
+        bounded.push_str(SUFFIX);
+        bounded
+    }
+
+    /// Redact every error message carried by a [`FridaError`] before propagation (`CS-55`).
+    pub fn redact_frida_error(&self, error: FridaError) -> FridaError {
+        match error {
+            FridaError::CapabilityDenied(msg) => {
+                FridaError::CapabilityDenied(self.redact_error_message(&msg))
+            }
+            FridaError::ForeignOwnerConflict {
+                resource,
+                owner,
+                attempted,
+            } => FridaError::ForeignOwnerConflict {
+                resource: self.redact_error_message(&resource),
+                owner,
+                attempted,
+            },
+            FridaError::WorkspaceViolation(msg) => {
+                FridaError::WorkspaceViolation(self.redact_error_message(&msg))
+            }
+            FridaError::InvalidArgument(msg) => {
+                FridaError::InvalidArgument(self.redact_error_message(&msg))
+            }
+            FridaError::NotFound(msg) => FridaError::NotFound(self.redact_error_message(&msg)),
+            FridaError::LimitExceeded(msg) => {
+                FridaError::LimitExceeded(self.redact_error_message(&msg))
+            }
+            FridaError::Cancelled(msg) => FridaError::Cancelled(self.redact_error_message(&msg)),
+            FridaError::TimedOut(msg) => FridaError::TimedOut(self.redact_error_message(&msg)),
+            FridaError::WorkerNotRunning(msg) => {
+                FridaError::WorkerNotRunning(self.redact_error_message(&msg))
+            }
+            FridaError::WorkerProtocol(msg) => {
+                FridaError::WorkerProtocol(self.redact_error_message(&msg))
+            }
+            FridaError::WorkerOperation(msg) => {
+                FridaError::WorkerOperation(self.redact_error_message(&msg))
+            }
+            FridaError::TransportClosed(msg) => {
+                FridaError::TransportClosed(self.redact_error_message(&msg))
+            }
+            FridaError::Io(msg) => FridaError::Io(self.redact_error_message(&msg)),
+            FridaError::Confinement(inner) => {
+                FridaError::CapabilityDenied(self.redact_error_message(&inner.to_string()))
+            }
+            FridaError::WorkspacePath(inner) => {
+                FridaError::WorkspaceViolation(self.redact_error_message(&inner.to_string()))
+            }
+            FridaError::FsSafe(inner) => {
+                FridaError::WorkspaceViolation(self.redact_error_message(&inner.to_string()))
+            }
+        }
+    }
+
+    /// Redact every error message carried by an [`SdkError`] crossing the tool boundary (`CS-55`).
+    pub fn redact_sdk_error(&self, error: SdkError) -> SdkError {
+        match error {
+            SdkError::CapabilityDenied(msg) => {
+                SdkError::CapabilityDenied(self.redact_error_message(&msg))
+            }
+            SdkError::StaleEpoch(msg) => SdkError::StaleEpoch(self.redact_error_message(&msg)),
+            SdkError::NotFound(msg) => SdkError::NotFound(self.redact_error_message(&msg)),
+            SdkError::InvalidArgument(msg) => {
+                SdkError::InvalidArgument(self.redact_error_message(&msg))
+            }
+            SdkError::Cancelled(msg) => SdkError::Cancelled(self.redact_error_message(&msg)),
+            SdkError::TimedOut(msg) => SdkError::TimedOut(self.redact_error_message(&msg)),
+            SdkError::FenceConflict(msg) => {
+                SdkError::FenceConflict(self.redact_error_message(&msg))
+            }
+            SdkError::MemoryDeleted(msg) => {
+                SdkError::MemoryDeleted(self.redact_error_message(&msg))
+            }
+            SdkError::Internal(msg) => SdkError::Internal(self.redact_error_message(&msg)),
+            SdkError::ConnectionLost(wire) => {
+                SdkError::connection_lost(self.redact_error_message(&wire.to_string()))
+            }
+            SdkError::Wire(wire) => {
+                SdkError::Internal(self.redact_error_message(&wire.to_string()))
+            }
+            SdkError::Contract(contract) => {
+                SdkError::InvalidArgument(self.redact_error_message(&contract.to_string()))
+            }
+            SdkError::ProviderRejected {
+                status,
+                retryable,
+                retry_after,
+                context_overflow,
+                message,
+            } => SdkError::ProviderRejected {
+                status,
+                retryable,
+                retry_after,
+                context_overflow,
+                message: self.redact_error_message(&message),
+            },
+        }
+    }
+
     /// Recursively redact secrets in all string leaves of a JSON value, including opaque string
     /// values (and string arrays) nested under sensitive JSON object keys.
     pub fn redact_json_value(&self, value: &serde_json::Value) -> serde_json::Value {
@@ -247,7 +384,6 @@ impl MemoryRedactor {
     fn collect_literal_spans(&self, data: &[u8], out: &mut Vec<Range<usize>>) {
         for literal in &self.literal_secrets {
             collect_subslice_spans(data, literal, out);
-            // Also redact UTF-16LE encoding of ASCII literals (common in Windows target memory).
             if literal.is_ascii() {
                 let mut utf16le = Vec::with_capacity(literal.len().saturating_mul(2));
                 for &byte in literal {
@@ -258,573 +394,6 @@ impl MemoryRedactor {
             }
         }
     }
-}
-
-fn collect_subslice_spans(haystack: &[u8], needle: &[u8], out: &mut Vec<Range<usize>>) {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return;
-    }
-    let mut pos = 0usize;
-    while let Some(rem) = haystack.get(pos..) {
-        if rem.len() < needle.len() {
-            break;
-        }
-        if rem.starts_with(needle) {
-            let end = pos.saturating_add(needle.len());
-            out.push(pos..end);
-            pos = end;
-        } else {
-            pos = pos.saturating_add(1);
-        }
-    }
-}
-
-fn collect_pem_spans(data: &[u8], out: &mut Vec<Range<usize>>) {
-    const BEGIN: &[u8] = b"-----BEGIN ";
-    const PRIV_KEY_SUFFIX: &[u8] = b"PRIVATE KEY-----";
-    const END_PREFIX: &[u8] = b"-----END ";
-
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let Some(slice) = data.get(pos..) else {
-            break;
-        };
-        if !slice.starts_with(BEGIN) {
-            pos = pos.saturating_add(1);
-            continue;
-        }
-        let header_limit = slice.len().min(96);
-        let Some(header) = slice.get(..header_limit) else {
-            break;
-        };
-        if find_subslice(header, PRIV_KEY_SUFFIX).is_none() {
-            pos = pos.saturating_add(BEGIN.len());
-            continue;
-        }
-        // Extend to the matching END trailer (or to the end of the buffer if truncated).
-        let mut end = data.len();
-        if let Some(end_offset) = find_subslice(slice, END_PREFIX) {
-            let after_end_prefix = pos
-                .saturating_add(end_offset)
-                .saturating_add(END_PREFIX.len());
-            if let Some(trailer) = data.get(after_end_prefix..) {
-                if let Some(trailer_done) = find_subslice(trailer, b"-----") {
-                    end = after_end_prefix
-                        .saturating_add(trailer_done)
-                        .saturating_add(5);
-                }
-            }
-        }
-        out.push(pos..end);
-        pos = end;
-    }
-}
-
-fn collect_prefixed_token_spans(data: &[u8], out: &mut Vec<Range<usize>>) {
-    const PREFIXES: [(&[u8], usize); 14] = [
-        (b"sk-ant-", 16),
-        (b"sk-proj-", 16),
-        (b"sk-", 16),
-        (b"rk_live_", 16),
-        (b"pk_live_", 16),
-        (b"ghp_", 16),
-        (b"gho_", 16),
-        (b"ghu_", 16),
-        (b"ghs_", 16),
-        (b"ghr_", 16),
-        (b"github_pat_", 20),
-        (b"xoxb-", 16),
-        (b"xoxp-", 16),
-        (b"AIza", 32),
-    ];
-
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let Some(slice) = data.get(pos..) else {
-            break;
-        };
-        let mut matched_end: Option<usize> = None;
-        for (prefix, min_total_len) in PREFIXES {
-            if slice.starts_with(prefix) && is_token_boundary(data, pos) {
-                let token_len = scan_token_len(slice);
-                if token_len >= min_total_len {
-                    matched_end = Some(pos.saturating_add(token_len));
-                    break;
-                }
-            }
-        }
-        if let Some(end) = matched_end {
-            out.push(pos..end);
-            pos = end;
-        } else {
-            pos = pos.saturating_add(1);
-        }
-    }
-}
-
-fn collect_aws_key_spans(data: &[u8], out: &mut Vec<Range<usize>>) {
-    const AWS_LEN: usize = 20;
-    let mut pos = 0usize;
-    while pos.saturating_add(AWS_LEN) <= data.len() {
-        let Some(candidate) = data.get(pos..pos.saturating_add(AWS_LEN)) else {
-            break;
-        };
-        let valid_prefix = candidate.starts_with(b"AKIA") || candidate.starts_with(b"ASIA");
-        if valid_prefix
-            && is_token_boundary(data, pos)
-            && candidate.get(4..).is_some_and(|rest| {
-                rest.iter()
-                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-            })
-            && !data
-                .get(pos.saturating_add(AWS_LEN))
-                .is_some_and(|byte| is_token_char(*byte))
-        {
-            out.push(pos..pos.saturating_add(AWS_LEN));
-            pos = pos.saturating_add(AWS_LEN);
-        } else {
-            pos = pos.saturating_add(1);
-        }
-    }
-}
-
-fn collect_jwt_spans(data: &[u8], out: &mut Vec<Range<usize>>) {
-    const JWT_PREFIX: &[u8] = b"eyJ";
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let Some(slice) = data.get(pos..) else {
-            break;
-        };
-        if !slice.starts_with(JWT_PREFIX) || !is_token_boundary(data, pos) {
-            pos = pos.saturating_add(1);
-            continue;
-        }
-        let Some(seg1) = scan_base64url_len(slice) else {
-            pos = pos.saturating_add(1);
-            continue;
-        };
-        let dot1 = seg1;
-        if slice.get(dot1) != Some(&b'.') {
-            pos = pos.saturating_add(1);
-            continue;
-        }
-        let after_dot1 = dot1.saturating_add(1);
-        let Some(rest1) = slice.get(after_dot1..) else {
-            break;
-        };
-        if !rest1.starts_with(JWT_PREFIX) {
-            pos = pos.saturating_add(1);
-            continue;
-        }
-        let Some(seg2) = scan_base64url_len(rest1) else {
-            pos = pos.saturating_add(1);
-            continue;
-        };
-        let dot2 = after_dot1.saturating_add(seg2);
-        if slice.get(dot2) != Some(&b'.') {
-            pos = pos.saturating_add(1);
-            continue;
-        }
-        let after_dot2 = dot2.saturating_add(1);
-        let Some(rest2) = slice.get(after_dot2..) else {
-            break;
-        };
-        let Some(seg3) = scan_base64url_len(rest2) else {
-            pos = pos.saturating_add(1);
-            continue;
-        };
-        let total = after_dot2.saturating_add(seg3);
-        if seg1 >= 8 && seg2 >= 8 && seg3 >= 8 {
-            out.push(pos..pos.saturating_add(total));
-            pos = pos.saturating_add(total);
-        } else {
-            pos = pos.saturating_add(1);
-        }
-    }
-}
-
-fn redact_sensitive_json_value(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
-            value.clone()
-        }
-        serde_json::Value::String(text) => {
-            if text.is_empty() {
-                serde_json::Value::String(String::new())
-            } else {
-                serde_json::Value::String(REDACTED_PLACEHOLDER.to_owned())
-            }
-        }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(redact_sensitive_json_value).collect())
-        }
-        serde_json::Value::Object(map) => {
-            let mut redacted = serde_json::Map::with_capacity(map.len());
-            for (key, val) in map {
-                redacted.insert(key.clone(), redact_sensitive_json_value(val));
-            }
-            serde_json::Value::Object(redacted)
-        }
-    }
-}
-
-fn is_sensitive_json_key(raw_key: &str) -> bool {
-    const EXACT_KEYS: [&str; 26] = [
-        "password",
-        "passwords",
-        "passwd",
-        "passphrase",
-        "secret",
-        "secrets",
-        "token",
-        "tokens",
-        "api_key",
-        "apikey",
-        "api_keys",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "auth_token",
-        "session_token",
-        "bearer_token",
-        "private_key",
-        "signing_key",
-        "encryption_key",
-        "client_secret",
-        "secret_key",
-        "authorization",
-        "proxy_authorization",
-        "cookie",
-        "set_cookie",
-    ];
-    const SUFFIXES: [&str; 12] = [
-        "_password",
-        "_passwd",
-        "_passphrase",
-        "_secret",
-        "_secrets",
-        "_token",
-        "_tokens",
-        "_api_key",
-        "_apikey",
-        "_private_key",
-        "_authorization",
-        "_credential",
-    ];
-
-    let normalized: String = raw_key
-        .trim()
-        .chars()
-        .map(|ch| {
-            if ch == '-' || ch == ' ' {
-                '_'
-            } else {
-                ch.to_ascii_lowercase()
-            }
-        })
-        .collect();
-    if normalized.ends_with("_count")
-        || normalized.ends_with("_len")
-        || normalized.ends_with("_length")
-        || normalized.ends_with("_limit")
-        || normalized.ends_with("_bytes")
-        || normalized.ends_with("_size")
-    {
-        return false;
-    }
-    if EXACT_KEYS.contains(&normalized.as_str()) {
-        return true;
-    }
-    SUFFIXES.iter().any(|suffix| normalized.ends_with(suffix))
-        || normalized == "credential"
-        || normalized == "credentials"
-        || normalized.ends_with("_credentials")
-}
-
-fn collect_auth_header_spans(data: &[u8], out: &mut Vec<Range<usize>>) {
-    const SCHEMES: [&[u8]; 2] = [b"bearer", b"basic"];
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let Some(slice) = data.get(pos..) else {
-            break;
-        };
-        let mut matched = false;
-        for scheme in SCHEMES {
-            if starts_with_ascii_ignore_case(slice, scheme) && is_token_boundary(data, pos) {
-                let after_scheme = pos.saturating_add(scheme.len());
-                if !data
-                    .get(after_scheme)
-                    .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
-                {
-                    continue;
-                }
-                let mut val_start = after_scheme.saturating_add(1);
-                while data
-                    .get(val_start)
-                    .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
-                {
-                    val_start = val_start.saturating_add(1);
-                }
-                if let Some(val_slice) = data.get(val_start..) {
-                    let val_len = scan_header_token_len(val_slice);
-                    if val_len >= MIN_REDACTED_KEY_BYTES {
-                        let end = val_start.saturating_add(val_len);
-                        out.push(val_start..end);
-                        pos = end;
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if !matched {
-            pos = pos.saturating_add(1);
-        }
-    }
-}
-
-fn collect_kv_secret_spans(data: &[u8], out: &mut Vec<Range<usize>>) {
-    const KEYS: [&[u8]; 19] = [
-        b"password",
-        b"passwd",
-        b"passphrase",
-        b"api_key",
-        b"api-key",
-        b"apikey",
-        b"access_token",
-        b"access-token",
-        b"refresh_token",
-        b"refresh-token",
-        b"client_secret",
-        b"client-secret",
-        b"private_key",
-        b"private-key",
-        b"secret_key",
-        b"secret-key",
-        b"authorization",
-        b"token",
-        b"secret",
-    ];
-
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let Some(slice) = data.get(pos..) else {
-            break;
-        };
-        let mut matched = false;
-        for key in KEYS {
-            if starts_with_ascii_ignore_case(slice, key) && is_key_boundary(data, pos) {
-                let mut cursor = pos.saturating_add(key.len());
-                // Skip optional closing quote on JSON keys (`"password": "..."`).
-                if data
-                    .get(cursor)
-                    .is_some_and(|byte| *byte == b'"' || *byte == b'\'')
-                {
-                    cursor = cursor.saturating_add(1);
-                }
-                while data
-                    .get(cursor)
-                    .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
-                {
-                    cursor = cursor.saturating_add(1);
-                }
-                if !data
-                    .get(cursor)
-                    .is_some_and(|byte| *byte == b'=' || *byte == b':')
-                {
-                    continue;
-                }
-                cursor = cursor.saturating_add(1);
-                while data
-                    .get(cursor)
-                    .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
-                {
-                    cursor = cursor.saturating_add(1);
-                }
-                let quote = data
-                    .get(cursor)
-                    .copied()
-                    .filter(|byte| *byte == b'"' || *byte == b'\'');
-                if quote.is_some() {
-                    cursor = cursor.saturating_add(1);
-                }
-                let mut val_start = cursor;
-                let Some(val_slice) = data.get(val_start..) else {
-                    break;
-                };
-                let val_len = match quote {
-                    Some(delim) => val_slice
-                        .iter()
-                        .take_while(|byte| **byte != delim && **byte >= 0x20 && **byte != 0x7f)
-                        .count(),
-                    None if key == b"authorization" => {
-                        let (offset, len) = scan_authorization_unquoted_token(val_slice);
-                        val_start = val_start.saturating_add(offset);
-                        len
-                    }
-                    None => scan_kv_unquoted_len(val_slice),
-                };
-                if val_len >= MIN_REDACTED_KEY_BYTES {
-                    let end = val_start.saturating_add(val_len);
-                    out.push(val_start..end);
-                    pos = end;
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if !matched {
-            pos = pos.saturating_add(1);
-        }
-    }
-}
-
-/// Parse an unquoted `Authorization:` value, supporting either `<scheme> <credential>` (such as
-/// `Token <secret>`, `ApiKey <secret>`, `Bearer\t<secret>`) or a direct `<credential>` token,
-/// without swallowing unrelated space-separated fields that follow on the same line.
-fn scan_authorization_unquoted_token(slice: &[u8]) -> (usize, usize) {
-    let first_len = scan_header_token_len(slice);
-    let first_is_scheme = (2..=16).contains(&first_len)
-        && slice
-            .get(..first_len)
-            .is_some_and(|head| head.iter().all(u8::is_ascii_alphabetic));
-    if first_is_scheme
-        && slice
-            .get(first_len)
-            .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
-    {
-        let mut second_start = first_len.saturating_add(1);
-        while slice
-            .get(second_start)
-            .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
-        {
-            second_start = second_start.saturating_add(1);
-        }
-        if let Some(rest) = slice.get(second_start..) {
-            let second_len = scan_header_token_len(rest);
-            if second_len >= MIN_REDACTED_KEY_BYTES {
-                return (second_start, second_len);
-            }
-        }
-    }
-    (0, first_len)
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|win| win == needle)
-}
-
-fn starts_with_ascii_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
-    haystack
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
-fn is_token_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-}
-
-fn is_token_boundary(data: &[u8], pos: usize) -> bool {
-    if pos == 0 {
-        return true;
-    }
-    if preceded_by_ansi_csi(data, pos) {
-        return true;
-    }
-    data.get(pos.saturating_sub(1))
-        .is_none_or(|prev| !is_token_char(*prev))
-}
-
-/// Returns `true` iff `data[..pos]` ends with an ANSI CSI sequence (`ESC [ <params> <final>`),
-/// preventing colored log/memory buffers such as `\x1b[31msk-...` from bypassing token boundaries.
-fn preceded_by_ansi_csi(data: &[u8], pos: usize) -> bool {
-    let Some(&final_byte) = data.get(pos.saturating_sub(1)) else {
-        return false;
-    };
-    if !(0x40..=0x7e).contains(&final_byte) {
-        return false;
-    }
-    let lookback_start = pos.saturating_sub(32);
-    let mut cursor = pos.saturating_sub(2);
-    while cursor > lookback_start {
-        let Some(&byte) = data.get(cursor) else {
-            break;
-        };
-        if byte == b'[' && data.get(cursor.saturating_sub(1)) == Some(&0x1b) {
-            return true;
-        }
-        if !(0x20..=0x3f).contains(&byte) {
-            return false;
-        }
-        cursor = cursor.saturating_sub(1);
-    }
-    false
-}
-
-fn is_key_boundary(data: &[u8], pos: usize) -> bool {
-    if pos == 0 || preceded_by_ansi_csi(data, pos) {
-        return true;
-    }
-    data.get(pos.saturating_sub(1))
-        .is_none_or(|prev| !(prev.is_ascii_alphanumeric() || *prev == b'_' || *prev == b'-'))
-}
-
-fn scan_token_len(slice: &[u8]) -> usize {
-    slice
-        .iter()
-        .take_while(|byte| is_token_char(**byte))
-        .count()
-}
-
-fn scan_header_token_len(slice: &[u8]) -> usize {
-    slice
-        .iter()
-        .take_while(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(**byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b'~')
-        })
-        .count()
-}
-
-fn scan_kv_unquoted_len(slice: &[u8]) -> usize {
-    slice
-        .iter()
-        .take_while(|byte| {
-            **byte > 0x20
-                && **byte < 0x7f
-                && !matches!(**byte, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
-        })
-        .count()
-}
-
-fn scan_base64url_len(slice: &[u8]) -> Option<usize> {
-    let len = slice
-        .iter()
-        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(**byte, b'_' | b'-'))
-        .count();
-    (len > 0).then_some(len)
-}
-
-fn merge_spans(mut spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    spans.retain(|span| span.start < span.end);
-    if spans.is_empty() {
-        return spans;
-    }
-    spans.sort_unstable_by_key(|span| (span.start, span.end));
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
-    for span in spans {
-        if let Some(last) = merged.last_mut() {
-            if span.start <= last.end {
-                last.end = last.end.max(span.end);
-                continue;
-            }
-        }
-        merged.push(span);
-    }
-    merged
 }
 
 #[cfg(test)]
@@ -898,5 +467,28 @@ mod tests {
         let redacted = redactor.redact_memory_read(&read);
         assert_eq!(redacted.redacted_bytes, wide.len());
         assert_eq!(redacted.redacted_hex, "XX".repeat(wide.len()));
+    }
+
+    #[test]
+    fn error_redaction_scrubs_secrets_terminal_escapes_and_truncates_oversized_messages() {
+        let redactor = MemoryRedactor::with_literal_secrets([b"WorkerLiteralSecret42".as_slice()]);
+        let raw = SdkError::Internal(format!(
+            "\x1b[31mError: Bearer sk-live-secret0123456789abcdef WorkerLiteralSecret42 {}\x1b[0m",
+            "x".repeat(MAX_ERROR_MESSAGE_BYTES + 256)
+        ));
+        let scrubbed = redactor.redact_sdk_error(raw);
+        let text = scrubbed.to_string();
+        assert!(!text.contains("sk-live-secret0123456789abcdef"));
+        assert!(!text.contains("WorkerLiteralSecret42"));
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains(REDACTED_PLACEHOLDER));
+        assert!(text.contains("[truncated]"));
+
+        // ANSI escape injected mid-token must not evade redaction and reassemble after stripping.
+        let split_token = "failed: sk-\x1b[31mlive-secret0123456789abcdef\x1b[0m end";
+        let scrubbed_split = redactor.redact_error_message(split_token);
+        assert!(!scrubbed_split.contains("sk-live-secret0123456789abcdef"));
+        assert!(!scrubbed_split.contains('\x1b'));
+        assert!(scrubbed_split.contains(REDACTED_PLACEHOLDER));
     }
 }

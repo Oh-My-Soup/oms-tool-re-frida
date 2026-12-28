@@ -1,6 +1,7 @@
 //! Security policy, R13 action classification, fail-closed capability verification (`CS-34`),
 //! workspace path confinement, and [`FridaToolConfig`] for `oms-tool-re-frida`.
 
+pub mod target;
 pub mod workspace;
 
 use std::{
@@ -12,14 +13,22 @@ use std::{
 use oms_confinement::{CHILD_LOCALE, default_search_path};
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, FsConstraints, NetworkProtocol, RedirectPolicy,
-    RelativeResourcePath, ResourceHandleId, SchedulingClass,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, TrustClass,
 };
 use oms_sdk::fs_grant::{authorize_fs_list, authorize_fs_read};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use self::workspace::is_local_device;
-pub use self::workspace::{FridaWorkspacePolicy, validate_spawn_args, validate_spawn_env};
+pub use self::{
+    target::{
+        FridaAttachAllowlist, FridaAttachTargetRule, frida_attach_handle, frida_kill_handle,
+        frida_spawn_target_id, has_any_attach_target_grant, has_any_kill_target_grant,
+        normalize_device_key, verify_invocation_binding, verify_target_handle_grant,
+    },
+    workspace::{FridaWorkspacePolicy, validate_spawn_args, validate_spawn_env},
+};
 use crate::{
+    MODULE_ID, UNCONFINED_MODULE_ID,
     error::FridaError,
     redaction::MemoryRedactor,
     supervisor::FridaWorkerTransport,
@@ -84,6 +93,8 @@ pub struct FridaActionClassification {
     pub requires_network: bool,
     /// Trimmed remote device selector when `requires_network` is `true`.
     pub remote_device: Option<String>,
+    /// Optional target-bound capability handle (`frida-attach:<id>` or `frida-kill:<id>`).
+    pub required_target_handle: Option<ResourceHandleId>,
     pub required_capabilities: Vec<CapabilitySpec>,
 }
 
@@ -182,6 +193,16 @@ pub fn classify_frida_action(
     action: FridaAction,
     device: Option<&str>,
 ) -> FridaActionClassification {
+    classify_frida_action_with_target(action, device, None)
+}
+
+/// Classify a [`FridaAction`] with an optional target-bound capability handle
+/// (`frida-attach:<id>` or `frida-kill:<id>`).
+pub fn classify_frida_action_with_target(
+    action: FridaAction,
+    device: Option<&str>,
+    required_target_handle: Option<ResourceHandleId>,
+) -> FridaActionClassification {
     let requires_network = device_requires_network(device);
     let remote_device = requires_network
         .then(|| device.map(str::trim).filter(|val| !val.is_empty()))
@@ -226,11 +247,16 @@ pub fn classify_frida_action(
             } else {
                 (ApprovalSeverity::High, FridaAuthorityTier::LifecycleControl)
             };
-            let allowed_program_handles: Vec<ResourceHandleId> =
+            let mut allowed_program_handles: Vec<ResourceHandleId> =
                 [FRIDA_WORKER_HANDLE, FRIDA_EXEC_HANDLE]
                     .into_iter()
                     .filter_map(|handle| parse_resource_handle(handle).ok())
                     .collect();
+            if let Some(ref target_handle) = required_target_handle {
+                if !allowed_program_handles.contains(target_handle) {
+                    allowed_program_handles.push(target_handle.clone());
+                }
+            }
             if !allowed_program_handles.is_empty() {
                 required_capabilities.push(CapabilitySpec::ProcessSpawn {
                     allowed_program_handles,
@@ -260,6 +286,7 @@ pub fn classify_frida_action(
         requires_exec_grant,
         requires_network,
         remote_device,
+        required_target_handle,
         required_capabilities,
     }
 }
@@ -428,6 +455,25 @@ pub fn authorize_frida_capabilities(
         )));
     }
 
+    // Synthetic `frida-exec` alone MUST NEVER authorize attaching to or killing arbitrary
+    // OS processes: require explicit target-bound `frida-attach:<id>` / `frida-kill:<id>`
+    // handles before reaching the worker.
+    if let Some(ref required_target) = classification.required_target_handle {
+        verify_target_handle_grant(required_target, granted_capabilities, None)?;
+    } else if classification.action == FridaAction::Attach
+        && !has_any_attach_target_grant(granted_capabilities)
+    {
+        return Err(FridaError::CapabilityDenied(
+            "frida action `attach` requires a target-bound `frida-attach:<target_id>` handle in ProcessSpawn; bare `frida-exec` cannot attach to arbitrary processes".to_owned(),
+        ));
+    } else if classification.action == FridaAction::Kill
+        && !has_any_kill_target_grant(granted_capabilities)
+    {
+        return Err(FridaError::CapabilityDenied(
+            "frida action `kill` requires a target-bound `frida-kill:<target_id>` handle in ProcessSpawn; bare `frida-exec` cannot kill arbitrary processes".to_owned(),
+        ));
+    }
+
     if classification.requires_network && !has_network_grant {
         let target_label = classification.remote_device.as_deref().unwrap_or("remote");
         return Err(FridaError::CapabilityDenied(format!(
@@ -501,7 +547,9 @@ pub struct FridaToolConfig {
     pub max_hooks_per_session: usize,
     /// Explicit environment variable allowlist for the confined worker subprocess.
     pub allowed_env: Vec<(String, String)>,
-    /// Pre-output secret redactor applied to memory dumps and message/eval responses (`CS-55`).
+    /// Fail-closed target allowlist governing which processes `attach` (and `kill`) may target.
+    pub attach_allowlist: FridaAttachAllowlist,
+    /// Pre-output secret redactor applied to memory dumps, outputs, and errors (`CS-55`).
     pub redactor: MemoryRedactor,
     /// Optional injectable worker transport (for deterministic tests or custom transports).
     pub transport: Option<Arc<dyn FridaWorkerTransport>>,
@@ -523,6 +571,10 @@ impl std::fmt::Debug for FridaToolConfig {
             .field("max_worker_frame_bytes", &self.max_worker_frame_bytes)
             .field("max_buffered_messages", &self.max_buffered_messages)
             .field("max_inline_output_bytes", &self.max_inline_output_bytes)
+            .field(
+                "attach_allowlist_rules",
+                &self.attach_allowlist.rules().len(),
+            )
             .field("has_custom_transport", &self.transport.is_some())
             .finish_non_exhaustive()
     }
@@ -554,9 +606,42 @@ impl FridaToolConfig {
             max_scripts_per_session: DEFAULT_MAX_SCRIPTS_PER_SESSION,
             max_hooks_per_session: DEFAULT_MAX_HOOKS_PER_SESSION,
             allowed_env,
+            attach_allowlist: FridaAttachAllowlist::new(),
             redactor: MemoryRedactor::new(),
             transport: None,
         }
+    }
+
+    /// Return the enforceable [`TrustClass`] matching `self.execution_mode`.
+    ///
+    /// `OsConfined` maps to [`TrustClass::ConfinedNative`]; `CleanEnvProcess` (unconfined
+    /// operator mode) MUST advertise [`TrustClass::PrivilegedService`] rather than falsely
+    /// claiming OS confinement.
+    pub const fn effective_trust_class(&self) -> TrustClass {
+        match self.execution_mode {
+            FridaExecutionMode::OsConfined => TrustClass::ConfinedNative,
+            FridaExecutionMode::CleanEnvProcess => TrustClass::PrivilegedService,
+        }
+    }
+
+    /// Return the module identifier matching `self.execution_mode`.
+    pub const fn effective_module_id(&self) -> &'static str {
+        match self.execution_mode {
+            FridaExecutionMode::OsConfined => MODULE_ID,
+            FridaExecutionMode::CleanEnvProcess => UNCONFINED_MODULE_ID,
+        }
+    }
+
+    /// Add one stable target rule to the fail-closed `attach` allowlist.
+    pub fn with_attach_target(mut self, rule: FridaAttachTargetRule) -> Self {
+        self.attach_allowlist.add_rule(rule);
+        self
+    }
+
+    /// Replace the configured `attach` target allowlist.
+    pub fn with_attach_allowlist(mut self, allowlist: FridaAttachAllowlist) -> Self {
+        self.attach_allowlist = allowlist;
+        self
     }
 
     pub fn with_python_executable(mut self, python: impl Into<PathBuf>) -> Self {
