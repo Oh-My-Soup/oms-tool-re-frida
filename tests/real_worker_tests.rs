@@ -51,12 +51,56 @@ use tempfile::TempDir;
 const HERMETIC_FAKE_FRIDA_PY: &str = r#"
 import json
 import os
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 __version__ = os.environ.get("FAKE_FRIDA_VERSION", "17.17.0")
 _STATE_FILE = os.environ.get("FAKE_FRIDA_STATE_FILE", "")
 _PROCS_FILE = os.environ.get("FAKE_FRIDA_PROCS_FILE", "")
+_JS_RUNTIME = os.environ.get("FAKE_FRIDA_JS_RUNTIME", "")
+_JS_PREFIX = json.loads(os.environ.get("FAKE_FRIDA_JS_PREFIX", "[]"))
+
+_ACTIVE_CANCELLABLE = threading.local()
+
+
+class OperationCancelledError(Exception):
+    pass
+
+
+class Cancellable:
+    def __init__(self):
+        self._event = threading.Event()
+
+    @property
+    def is_cancelled(self):
+        return self._event.is_set()
+
+    def cancel(self):
+        self._event.set()
+        _log_event("cancellable_cancelled", {})
+
+    def wait_cancel(self, timeout):
+        return self._event.wait(timeout=timeout)
+
+    def __enter__(self):
+        stack = getattr(_ACTIVE_CANCELLABLE, "stack", None)
+        if stack is None:
+            stack = []
+            _ACTIVE_CANCELLABLE.stack = stack
+        stack.append(self)
+        return self
+
+    def __exit__(self, *exc):
+        _ACTIVE_CANCELLABLE.stack.pop()
+        return False
+
+
+def _current_cancellable():
+    stack = getattr(_ACTIVE_CANCELLABLE, "stack", None)
+    return stack[-1] if stack else None
 
 
 def _load_overrides():
@@ -105,9 +149,69 @@ class _Core:
 core = _Core()
 
 
+def _exec_real_js_export(script_source, method, args):
+    harness = (
+        "'use strict';\n"
+        "const __emit = typeof print === 'function' && typeof console === 'undefined' ? print : console.log;\n"
+        "globalThis.rpc = { exports: {} };\n"
+        "globalThis.send = function() {};\n"
+        "globalThis.ptr = function(v) { return { _v: String(v), isNull() { return this._v === '0x0'; }, toString() { return this._v; } }; };\n"
+        "globalThis.Process = { enumerateModules() { return []; }, findModuleByName() { return null; }, enumerateRanges() { return []; }, enumerateThreads() { return []; } };\n"
+        "globalThis.Module = { findGlobalExportByName() { return null; } };\n"
+        "globalThis.DebugSymbol = { fromName() { return null; }, fromAddress() { return null; } };\n"
+        "globalThis.Memory = { scan() {} };\n"
+        "globalThis.Interceptor = { attach() { return { detach() {} }; } };\n"
+        "globalThis.Thread = { backtrace() { return []; } };\n"
+        "globalThis.Backtracer = { ACCURATE: 1 };\n"
+        + script_source
+        + "\n;(async function() {\n"
+        f"  const __fn = globalThis.rpc.exports[{json.dumps(method)}];\n"
+        f"  if (typeof __fn !== 'function') throw new Error('missing export: ' + {json.dumps(method)});\n"
+        f"  const __res = await __fn(...{json.dumps(args)});\n"
+        "  __emit(JSON.stringify({ ok: true, result: __res }));\n"
+        "})().catch(err => {\n"
+        "  __emit(JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) }));\n"
+        "});\n"
+    )
+    temp_dir = os.path.dirname(_STATE_FILE) if _STATE_FILE else None
+    fd, path = tempfile.mkstemp(prefix="oms-js-rpc-", suffix=".js", dir=temp_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(harness)
+        proc = subprocess.run(
+            [_JS_RUNTIME, *_JS_PREFIX, path],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise _Core.RPCException(f"JS runtime produced no output: {proc.stderr.strip()}")
+    payload = json.loads(lines[-1])
+    if not payload.get("ok"):
+        raise _Core.RPCException(payload.get("error") or "JS RPC export threw")
+    return payload.get("result")
+
+
 class _FakeExports:
     def __init__(self, script):
         self._script = script
+
+    def __getattr__(self, method):
+        if _JS_RUNTIME:
+            def _call_real_js(*args):
+                _log_event("real_js_rpc_call", {"script": self._script.name, "method": method})
+                return _exec_real_js_export(self._script.source, method, list(args))
+            return _call_real_js
+        raise AttributeError(method)
 
     def read(self, spec, size):
         return {"address": str(spec), "size": size, "hex": "41" * min(size, 64)}
@@ -130,6 +234,8 @@ class _FakeExports:
 
     def evaluate(self, source, max_bytes=65536):
         _log_event("agent_evaluate", {"source": source, "max_bytes": max_bytes})
+        if _JS_RUNTIME and not source.startswith("__"):
+            return _exec_real_js_export(self._script.source, "evaluate", [source, max_bytes])
         if source == "__HUGE_OUTBOUND__":
             return "Z" * 16384
         if source == "__HUGE_LIST__":
@@ -153,14 +259,20 @@ class _FakeExports:
 
     def echo(self, *args):
         _log_event("rpc_call_echo", {"argc": len(args)})
+        if _JS_RUNTIME:
+            return _exec_real_js_export(self._script.source, "echo", list(args))
         return list(args)
 
     def huge_rpc(self):
         _log_event("rpc_call_huge", {})
+        if _JS_RUNTIME:
+            return _exec_real_js_export(self._script.source, "huge_rpc", [])
         return "R" * 16384
 
     def huge_rpc_list(self):
         _log_event("rpc_call_huge_list", {})
+        if _JS_RUNTIME:
+            return _exec_real_js_export(self._script.source, "huge_rpc_list", [])
         return ["r"] * 5000
 
 
@@ -225,10 +337,12 @@ class _FakeSession:
 
 
 class _FakeProc:
-    def __init__(self, pid, name, path, started, uid=1000):
+    def __init__(self, pid, name, path, started, uid=1000, extra_params=None):
         self.pid = pid
         self.name = name
         self.parameters = {"path": path, "started": started, "uid": uid}
+        if isinstance(extra_params, dict):
+            self.parameters.update(extra_params)
 
 
 class _FakeDevice:
@@ -239,6 +353,7 @@ class _FakeDevice:
         self._next_spawn_pid = 51000
         self._spawned_procs = {}
         self._output_listeners = []
+        self._wedged = False
 
     def on(self, event, cb):
         if event == "output":
@@ -246,6 +361,12 @@ class _FakeDevice:
 
     def enumerate_processes(self, pids=None, scope="minimal"):
         overrides = _load_overrides()
+        if self._wedged:
+            _log_event("device_enumerate_wedged", {"device": self.id})
+            time.sleep(30.0)
+        if overrides.get("delay_before_prepare_ms"):
+            _log_event("device_prepare_blocking", {"device": self.id})
+            time.sleep(float(overrides["delay_before_prepare_ms"]) / 1000.0)
         procs = {
             42420: _FakeProc(42420, "target_app", "/workspace/target_app", "2026-12-28T09:00:00Z", 1000),
             **self._spawned_procs,
@@ -253,12 +374,18 @@ class _FakeDevice:
         for pid_str, spec in _load_shared_procs().items():
             pid_int = int(pid_str)
             if spec is not None:
+                extra = {}
+                if "env" in spec and spec["env"] is not None:
+                    extra["env"] = spec["env"]
+                if "argv" in spec and spec["argv"] is not None:
+                    extra["argv"] = spec["argv"]
                 procs[pid_int] = _FakeProc(
                     pid_int,
                     spec["name"],
                     spec.get("path"),
                     spec.get("started"),
                     spec.get("uid", 1000),
+                    extra_params=extra,
                 )
         for pid_str, spec in overrides.get("processes", {}).items():
             pid_int = int(pid_str)
@@ -305,16 +432,91 @@ class _FakeDevice:
 
     def spawn(self, target, stdio="pipe", **kwargs):
         overrides = _load_overrides()
+        cancellable = _current_cancellable()
+        prog = target[0] if isinstance(target, list) else str(target)
+        argv = list(target) if isinstance(target, list) else [prog]
+        spawn_env = kwargs.get("env") if isinstance(kwargs.get("env"), dict) else {}
+
+        if overrides.get("abort_spawn_on_cancel") and cancellable is not None:
+            _log_event("device_spawn_cancellable_wait", {"device": self.id, "program": prog})
+            if cancellable.wait_cancel(timeout=float(overrides.get("delay_spawn_ms") or 5000) / 1000.0):
+                _log_event("device_spawn_cancelled_via_cancellable", {"device": self.id, "program": prog})
+                raise OperationCancelledError("spawn cancelled via frida.Cancellable")
+
+        if overrides.get("hang_spawn_after_create_ms"):
+            # Simulate remote frida-server creating the suspended process and then hanging
+            # BEFORE returning the PID to the client!
+            self._next_spawn_pid += 1
+            pid = self._next_spawn_pid
+            started = f"2026-12-28T09:40:{pid % 60:02d}Z"
+            extra = {"argv": argv}
+            if not overrides.get("omit_spawn_token_telemetry"):
+                extra["env"] = dict(spawn_env)
+            self._spawned_procs[pid] = _FakeProc(pid, prog, prog, started, 1000, extra_params=extra)
+            shared = _load_shared_procs()
+            shared[str(pid)] = {
+                "name": prog,
+                "path": prog,
+                "started": started,
+                "uid": 1000,
+                "argv": argv,
+                "env": None if overrides.get("omit_spawn_token_telemetry") else dict(spawn_env),
+            }
+            if overrides.get("spawn_concurrent_innocent"):
+                self._next_spawn_pid += 1
+                innocent_pid = self._next_spawn_pid
+                innocent_extra = {"argv": argv}
+                if not overrides.get("omit_spawn_token_telemetry"):
+                    innocent_extra["env"] = {}
+                self._spawned_procs[innocent_pid] = _FakeProc(
+                    innocent_pid, prog, prog, started, 1000, extra_params=innocent_extra
+                )
+                shared[str(innocent_pid)] = {
+                    "name": prog,
+                    "path": prog,
+                    "started": started,
+                    "uid": 1000,
+                    "argv": argv,
+                    "env": None if overrides.get("omit_spawn_token_telemetry") else {},
+                }
+                _log_event(
+                    "innocent_concurrent_proc",
+                    {"device": self.id, "pid": innocent_pid, "program": prog},
+                )
+            _save_shared_procs(shared)
+            if overrides.get("wedge_device_on_hang_spawn"):
+                self._wedged = True
+            _log_event(
+                "device_spawn_created_then_hung",
+                {
+                    "device": self.id,
+                    "pid": pid,
+                    "program": prog,
+                    "has_token": bool(spawn_env.get("OMS_FRIDA_SPAWN_TOKEN")),
+                },
+            )
+            time.sleep(float(overrides["hang_spawn_after_create_ms"]) / 1000.0)
+            return pid
+
         if overrides.get("delay_spawn_ms"):
             _log_event("device_spawn_blocking", {"device": self.id})
             time.sleep(float(overrides["delay_spawn_ms"]) / 1000.0)
         self._next_spawn_pid += 1
         pid = self._next_spawn_pid
-        prog = target[0] if isinstance(target, list) else str(target)
         started = None if overrides.get("omit_spawn_started") else f"2026-12-28T09:40:{pid % 60:02d}Z"
-        self._spawned_procs[pid] = _FakeProc(pid, prog, prog, started, 1000)
+        extra = {"argv": argv}
+        if not overrides.get("omit_spawn_token_telemetry"):
+            extra["env"] = dict(spawn_env)
+        self._spawned_procs[pid] = _FakeProc(pid, prog, prog, started, 1000, extra_params=extra)
         shared = _load_shared_procs()
-        shared[str(pid)] = {"name": prog, "path": prog, "started": started, "uid": 1000}
+        shared[str(pid)] = {
+            "name": prog,
+            "path": prog,
+            "started": started,
+            "uid": 1000,
+            "argv": argv,
+            "env": None if overrides.get("omit_spawn_token_telemetry") else dict(spawn_env),
+        }
         _save_shared_procs(shared)
         _log_event("device_spawn", {"device": self.id, "pid": pid, "program": prog})
         return pid
@@ -349,6 +551,10 @@ _DEVICES = {
 
 
 def enumerate_devices():
+    overrides = _load_overrides()
+    if overrides.get("delay_devices_ms"):
+        _log_event("enumerate_devices_blocking", {})
+        time.sleep(float(overrides["delay_devices_ms"]) / 1000.0)
     return list(_DEVICES.values())
 
 
@@ -372,7 +578,7 @@ def get_device(device_id, timeout=5):
 
 fn find_python3() -> Option<PathBuf> {
     let candidates: &[&str] = if cfg!(windows) {
-        &["python3.exe", "python.exe"]
+        &["python.exe", "python3.exe"]
     } else {
         &["python3", "python"]
     };
@@ -380,7 +586,15 @@ fn find_python3() -> Option<PathBuf> {
     for dir in std::env::split_paths(&path_var) {
         for name in candidates {
             let full = dir.join(name);
-            if full.is_file() {
+            if full.is_file()
+                && std::process::Command::new(&full)
+                    .args([
+                        "-c",
+                        "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)",
+                    ])
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            {
                 return Some(full);
             }
         }
@@ -559,6 +773,7 @@ async fn real_python_worker_startup_protocol_and_version_validation_under_confin
     let mut direct_child = tokio::process::Command::new(&python)
         .args(["-u", "--", &worker_ver_script.to_string_lossy()])
         .env_clear()
+        .envs(oms_confinement::system_variables())
         .env("PYTHONPATH", &site_dir)
         .env("FAKE_FRIDA_VERSION", "17.18.0")
         .env("PYTHONUNBUFFERED", "1")
@@ -1155,6 +1370,7 @@ async fn real_python_worker_blocks_pid_reuse_and_cleans_suspended_spawns_on_ever
     let mut child = tokio::process::Command::new(&python)
         .args(["-u", "--", &worker_script_path.to_string_lossy()])
         .env_clear()
+        .envs(oms_confinement::system_variables())
         .env("PYTHONPATH", &site_dir)
         .env("FAKE_FRIDA_VERSION", "17.17.0")
         .env("FAKE_FRIDA_STATE_FILE", &state_file)
@@ -1178,14 +1394,34 @@ async fn real_python_worker_blocks_pid_reuse_and_cleans_suspended_spawns_on_ever
     tokio::io::AsyncWriteExt::flush(&mut child_stdin)
         .await
         .unwrap();
+    let mut saw_spawn_prepared = false;
+    let mut saw_spawn_invoking = false;
     let mut saw_spawn_created = false;
     let mut eof_pid: Option<u64> = None;
-    for _ in 0..4 {
+    for _ in 0..8 {
         let mut reply_line = String::new();
         tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut reply_line)
             .await
             .unwrap();
         let frame_val: Value = serde_json::from_str(reply_line.trim()).unwrap();
+        if frame_val.get("event") == Some(&json!("spawn_prepared")) {
+            saw_spawn_prepared = true;
+            assert_eq!(frame_val.get("requestId"), Some(&json!("r1")));
+            tokio::io::AsyncWriteExt::write_all(
+                &mut child_stdin,
+                b"{\"id\":\"ack1\",\"op\":\"spawn_commit\",\"targetId\":\"r1\"}\n",
+            )
+            .await
+            .unwrap();
+            tokio::io::AsyncWriteExt::flush(&mut child_stdin)
+                .await
+                .unwrap();
+            continue;
+        }
+        if frame_val.get("event") == Some(&json!("spawn_invoking")) {
+            saw_spawn_invoking = true;
+            continue;
+        }
         if frame_val.get("event") == Some(&json!("spawn_created")) {
             saw_spawn_created = true;
             assert_eq!(frame_val.get("requestId"), Some(&json!("r1")));
@@ -1197,8 +1433,8 @@ async fn real_python_worker_blocks_pid_reuse_and_cleans_suspended_spawns_on_ever
         }
     }
     assert!(
-        saw_spawn_created,
-        "spawn must emit spawn_created progress handshake event before final reply"
+        saw_spawn_prepared && saw_spawn_invoking && saw_spawn_created,
+        "spawn must complete two-phase acknowledged handshake (prepared={saw_spawn_prepared}, invoking={saw_spawn_invoking}, created={saw_spawn_created})"
     );
     let eof_pid = eof_pid.expect("spawn must return numeric result.pid");
     // Drop stdin immediately (EOF without sending `shutdown`) and wait for worker exit.
@@ -1483,6 +1719,7 @@ async fn real_python_worker_enforces_preallocation_frame_buffer_and_call_args_li
     let mut child = tokio::process::Command::new(&python)
         .args(["-u", "--", &worker_path.to_string_lossy()])
         .env_clear()
+        .envs(oms_confinement::system_variables())
         .env("PYTHONPATH", &site_dir)
         .env("FAKE_FRIDA_VERSION", "17.17.0")
         .env("OMS_FRIDA_MAX_FRAME_BYTES", "2048")
@@ -2342,5 +2579,1011 @@ async fn real_python_worker_failed_kill_never_emits_false_spawn_cleaned_and_shut
             .iter()
             .any(|entry| entry.get("event") == Some(&json!("device_kill_completed"))),
         "shutdown/cancel must wait on cleanup_done until slow in-flight device.kill finishes: {slow_events:?}"
+    );
+}
+
+fn find_working_js_runtime_for_e2e() -> (PathBuf, Vec<String>) {
+    let mut candidates: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let names: &[(&str, &[&str])] = if cfg!(windows) {
+        &[
+            ("node.exe", &[]),
+            ("bun.exe", &[]),
+            ("deno.exe", &["run", "--no-prompt"]),
+            ("qjs.exe", &[]),
+        ]
+    } else {
+        &[
+            ("node", &[]),
+            ("bun", &[]),
+            ("deno", &["run", "--no-prompt"]),
+            ("qjs", &[]),
+        ]
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for (exe, prefix) in names {
+                let full = dir.join(exe);
+                if full.is_file() {
+                    candidates.push((full, prefix.iter().map(|item| (*item).to_owned()).collect()));
+                }
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        for (dir1, dir2, bin) in [(".local", "bin", "bun"), (".bun", "bin", "bun")] {
+            let candidate = home_path.join(dir1).join(dir2).join(bin);
+            if candidate.is_file() {
+                candidates.push((candidate, Vec::new()));
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let win_bun = PathBuf::from(profile)
+            .join(".bun")
+            .join("bin")
+            .join("bun.exe");
+        if win_bun.is_file() {
+            candidates.push((win_bun, Vec::new()));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for mac_path in [
+        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc",
+        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Resources/jsc",
+    ] {
+        let mac_jsc = PathBuf::from(mac_path);
+        if mac_jsc.is_file() {
+            candidates.push((mac_jsc, Vec::new()));
+        }
+    }
+    let temp = TempDir::new().unwrap();
+    let probe = temp.path().join("probe_e2e.js");
+    fs::write(
+        &probe,
+        "const __p = typeof print === 'function' && typeof console === 'undefined' ? print : console.log; __p('OK');",
+    )
+    .unwrap();
+    for (prog, prefix) in candidates {
+        let mut cmd = std::process::Command::new(&prog);
+        for arg in &prefix {
+            cmd.arg(arg);
+        }
+        cmd.arg(&probe);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("OK") {
+                return (prog, prefix);
+            }
+        }
+    }
+    panic!("no working JS runtime found for end-to-end real worker JS bounder test");
+}
+
+#[tokio::test]
+async fn real_python_worker_acknowledged_spawn_aborts_before_device_spawn_on_precommit_cancel() {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    let mut cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    cfg.allow_network = true;
+    cfg.allowed_remote_device = Some("tcp://127.0.0.1:27042".to_owned());
+    cfg.shutdown_timeout = Duration::from_secs(2);
+
+    let transport = Arc::new(ConfinedStdioWorkerTransport::new(cfg));
+    transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+
+    // Delay inside pre-spawn baseline enumeration so cancel arrives BEFORE `spawn_commit`.
+    // Worker MUST abort cleanly with `spawn_aborted` and NEVER call `device.spawn()`.
+    fs::write(
+        &state_file,
+        json!({ "delay_before_prepare_ms": 1000 }).to_string(),
+    )
+    .unwrap();
+
+    let (cancel_tx, cancel_rx) = CancelSignal::channel();
+    let transport_clone = Arc::clone(&transport);
+    let spawn_task = tokio::spawn(async move {
+        transport_clone
+            .request(
+                "spawn",
+                json!({ "device": "127.0.0.1:27042", "program": "/remote/app_precommit_cancel" }),
+                Duration::from_secs(10),
+                &cancel_rx,
+            )
+            .await
+    });
+    wait_for_log_event(&log_file, "device_prepare_blocking", Duration::from_secs(5)).await;
+    let _ = cancel_tx.send(true);
+
+    let err = spawn_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, FridaError::Cancelled(_)),
+        "expected Cancelled, got {err:?}"
+    );
+    assert!(
+        !err.to_string().contains("unconfirmed"),
+        "pre-commit abort must confirm zero process created without unconfirmed warning, got {err:?}"
+    );
+
+    let events = read_event_log(&log_file);
+    assert!(
+        !events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_spawn"))
+                || entry.get("event") == Some(&json!("device_spawn_created_then_hung"))
+        }),
+        "pre-commit cancellation must NEVER invoke device.spawn(): {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn real_python_worker_remote_hung_device_spawn_never_returning_pid_is_identified_and_cleaned_by_token()
+ {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    // 1. In-worker reconciliation when remote `device.spawn()` creates a suspended process,
+    //    an innocent concurrent process with the SAME name/argv starts without our token,
+    //    and `device.spawn()` then HANGS FOREVER (never returns PID!).
+    let mut cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    cfg.allow_network = true;
+    cfg.allowed_remote_device = Some("tcp://127.0.0.1:27042".to_owned());
+    cfg.shutdown_timeout = Duration::from_secs(3);
+
+    let transport = Arc::new(ConfinedStdioWorkerTransport::new(cfg));
+    transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+
+    fs::write(
+        &state_file,
+        json!({
+            "hang_spawn_after_create_ms": 60000,
+            "spawn_concurrent_innocent": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (cancel_tx, cancel_rx) = CancelSignal::channel();
+    let t_clone = Arc::clone(&transport);
+    let task = tokio::spawn(async move {
+        t_clone
+            .request(
+                "spawn",
+                json!({ "device": "127.0.0.1:27042", "program": "/remote/app_hung_never_returns" }),
+                Duration::from_secs(15),
+                &cancel_rx,
+            )
+            .await
+    });
+
+    let hung_evt = wait_for_log_event(
+        &log_file,
+        "device_spawn_created_then_hung",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(hung_evt.pointer("/detail/has_token"), Some(&json!(true)));
+    let leaked_pid = hung_evt
+        .pointer("/detail/pid")
+        .and_then(Value::as_u64)
+        .unwrap();
+    let innocent_evt = wait_for_log_event(
+        &log_file,
+        "innocent_concurrent_proc",
+        Duration::from_secs(5),
+    )
+    .await;
+    let innocent_pid = innocent_evt
+        .pointer("/detail/pid")
+        .and_then(Value::as_u64)
+        .unwrap();
+    assert_ne!(leaked_pid, innocent_pid);
+
+    let _ = cancel_tx.send(true);
+    let err = task.await.unwrap().unwrap_err();
+    assert!(matches!(err, FridaError::Cancelled(_)));
+    assert!(
+        !err.to_string().contains("unconfirmed"),
+        "token-reconciled hung spawn must confirm cleanup, got {err:?}"
+    );
+
+    let events = read_event_log(&log_file);
+    assert!(
+        events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(leaked_pid))
+        }),
+        "hung remote spawn pid {leaked_pid} must be identified by OMS_FRIDA_SPAWN_TOKEN and killed"
+    );
+    assert!(
+        !events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(innocent_pid))
+        }),
+        "innocent concurrent process pid {innocent_pid} with same name MUST NEVER be killed"
+    );
+
+    // 2. Wedged-device recovery: when BOTH `device.spawn()` AND `device.enumerate_processes()`
+    //    hang on the original worker's TCP connection, the host retires the wedged worker and
+    //    spawns a FRESH recovery worker running `reconcile_spawn` on a clean connection to kill
+    //    the leaked remote suspended target!
+    let log_file_2 = temp.path().join("wedged_recovery.jsonl");
+    fs::write(temp.path().join("fake_procs.json"), "{}").unwrap();
+    let mut cfg2 = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file_2,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    cfg2.allow_network = true;
+    cfg2.allowed_remote_device = Some("tcp://127.0.0.1:27042".to_owned());
+    cfg2.shutdown_timeout = Duration::from_millis(1200);
+
+    let transport2 = Arc::new(ConfinedStdioWorkerTransport::new(cfg2));
+    transport2
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+
+    fs::write(
+        &state_file,
+        json!({
+            "hang_spawn_after_create_ms": 60000,
+            "wedge_device_on_hang_spawn": true,
+            "spawn_concurrent_innocent": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (wedged_tx, wedged_signal) = CancelSignal::channel();
+    let t_clone2 = Arc::clone(&transport2);
+    let task2 = tokio::spawn(async move {
+        t_clone2
+            .request(
+                "spawn",
+                json!({ "device": "127.0.0.1:27042", "program": "/remote/app_wedged_conn" }),
+                Duration::from_secs(15),
+                &wedged_signal,
+            )
+            .await
+    });
+    let hung_evt2 = wait_for_log_event(
+        &log_file_2,
+        "device_spawn_created_then_hung",
+        Duration::from_secs(5),
+    )
+    .await;
+    let wedged_leaked_pid = hung_evt2
+        .pointer("/detail/pid")
+        .and_then(Value::as_u64)
+        .unwrap();
+    let wedged_innocent_pid = wait_for_log_event(
+        &log_file_2,
+        "innocent_concurrent_proc",
+        Duration::from_secs(5),
+    )
+    .await
+    .pointer("/detail/pid")
+    .and_then(Value::as_u64)
+    .unwrap();
+
+    let _ = wedged_tx.send(true);
+    let err2 = task2.await.unwrap().unwrap_err();
+    assert!(matches!(err2, FridaError::Cancelled(_)));
+    assert!(
+        !err2.to_string().contains("unconfirmed"),
+        "fresh recovery worker reconcile_spawn must recover wedged hung remote spawn, got {err2:?}"
+    );
+
+    let events2 = read_event_log(&log_file_2);
+    assert!(
+        events2
+            .iter()
+            .any(|entry| entry.get("event") == Some(&json!("device_enumerate_wedged"))),
+        "test must exercise wedged in-worker connection fallback"
+    );
+    assert!(
+        events2.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(wedged_leaked_pid))
+        }),
+        "fresh recovery worker must identify and kill wedged remote spawn pid {wedged_leaked_pid}"
+    );
+    assert!(
+        !events2.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(wedged_innocent_pid))
+        }),
+        "fresh recovery worker must NEVER kill innocent concurrent pid {wedged_innocent_pid}"
+    );
+}
+
+#[tokio::test]
+async fn real_python_worker_remote_hung_device_spawn_without_verifiable_token_refuses_guess_kill_and_surfaces_unconfirmed_orphan()
+ {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    let mut cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    cfg.allow_network = true;
+    cfg.allowed_remote_device = Some("tcp://127.0.0.1:27042".to_owned());
+    cfg.shutdown_timeout = Duration::from_millis(1200);
+
+    let transport = Arc::new(ConfinedStdioWorkerTransport::new(cfg));
+    transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+
+    // Opaque remote frida-server does NOT expose `env`/token in `enumerate_processes(scope="full")`.
+    // Worker + recovery worker MUST refuse unverified guess-kill AND surface explicit unconfirmed
+    // unreturned spawn diagnostics naming the token and suspected PID!
+    fs::write(
+        &state_file,
+        json!({
+            "hang_spawn_after_create_ms": 60000,
+            "omit_spawn_token_telemetry": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (cancel_tx, cancel_rx) = CancelSignal::channel();
+    let t_clone = Arc::clone(&transport);
+    let task = tokio::spawn(async move {
+        t_clone
+            .request(
+                "spawn",
+                json!({ "device": "127.0.0.1:27042", "program": "/remote/opaque_hung_app" }),
+                Duration::from_secs(15),
+                &cancel_rx,
+            )
+            .await
+    });
+
+    let hung_evt = wait_for_log_event(
+        &log_file,
+        "device_spawn_created_then_hung",
+        Duration::from_secs(5),
+    )
+    .await;
+    let opaque_pid = hung_evt
+        .pointer("/detail/pid")
+        .and_then(Value::as_u64)
+        .unwrap();
+    let _ = cancel_tx.send(true);
+
+    let err = task.await.unwrap().unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        matches!(err, FridaError::Cancelled(_))
+            && msg.contains("unconfirmed unreturned spawn token oms-spawn-")
+            && msg.contains(&opaque_pid.to_string()),
+        "opaque hung remote spawn must surface unconfirmed token + suspected pid {opaque_pid}, got {err:?}"
+    );
+
+    let events = read_event_log(&log_file);
+    assert!(
+        !events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_kill"))
+                && entry.pointer("/detail/pid") == Some(&json!(opaque_pid))
+        }),
+        "without verifiable spawn token, reconciliation must fail closed and NEVER guess-kill pid {opaque_pid}"
+    );
+}
+
+#[tokio::test]
+async fn real_python_worker_cancellable_aborts_inflight_device_spawn_cleanly() {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    let mut cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    cfg.allow_network = true;
+    cfg.allowed_remote_device = Some("tcp://127.0.0.1:27042".to_owned());
+    cfg.shutdown_timeout = Duration::from_secs(2);
+
+    let transport = Arc::new(ConfinedStdioWorkerTransport::new(cfg));
+    transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+
+    fs::write(
+        &state_file,
+        json!({ "abort_spawn_on_cancel": true, "delay_spawn_ms": 10000 }).to_string(),
+    )
+    .unwrap();
+
+    let (cancel_tx, cancel_rx) = CancelSignal::channel();
+    let t_clone = Arc::clone(&transport);
+    let task = tokio::spawn(async move {
+        t_clone
+            .request(
+                "spawn",
+                json!({ "device": "127.0.0.1:27042", "program": "/remote/cancellable_app" }),
+                Duration::from_secs(15),
+                &cancel_rx,
+            )
+            .await
+    });
+
+    wait_for_log_event(
+        &log_file,
+        "device_spawn_cancellable_wait",
+        Duration::from_secs(5),
+    )
+    .await;
+    let _ = cancel_tx.send(true);
+    let err = task.await.unwrap().unwrap_err();
+    assert!(matches!(err, FridaError::Cancelled(_)));
+
+    let events = read_event_log(&log_file);
+    assert!(
+        events
+            .iter()
+            .any(|entry| entry.get("event") == Some(&json!("cancellable_cancelled"))),
+        "op_cancel must trigger frida.Cancellable.cancel()"
+    );
+    assert!(
+        events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_spawn_cancelled_via_cancellable"))
+        }),
+        "in-flight device.spawn must unblock via frida.Cancellable"
+    );
+}
+
+#[tokio::test]
+async fn real_python_worker_bounds_and_prunes_dispatch_queue_cancelled_set_and_pending_spawns() {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    // 1. Live subprocess backpressure test: OMS_FRIDA_MAX_DISPATCH_QUEUE=2,
+    //    OMS_FRIDA_MAX_CANCELLED_REQUESTS=4. Block dispatch thread on 1 slow `devices` call,
+    //    fill 2 queue slots, then verify the 4th request is IMMEDIATELY rejected with backpressure
+    //    without blocking out-of-band `cancel` frames!
+    fs::write(&state_file, json!({ "delay_devices_ms": 2000 }).to_string()).unwrap();
+    let worker_path = temp.path().join("worker_bounded_queue.py");
+    fs::write(&worker_path, oms_tool_re_frida::FRIDA_WORKER_SCRIPT).unwrap();
+
+    let mut child = tokio::process::Command::new(&python)
+        .args(["-u", "--", &worker_path.to_string_lossy()])
+        .env_clear()
+        .envs(oms_confinement::system_variables())
+        .env("PYTHONPATH", &site_dir)
+        .env("FAKE_FRIDA_VERSION", "17.17.0")
+        .env("FAKE_FRIDA_STATE_FILE", &state_file)
+        .env("FAKE_FRIDA_LOG_FILE", &log_file)
+        .env("OMS_FRIDA_MAX_DISPATCH_QUEUE", "2")
+        .env("OMS_FRIDA_MAX_CANCELLED_REQUESTS", "4")
+        .env("OMS_FRIDA_MAX_PENDING_SPAWNS", "4")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = tokio::io::BufReader::new(stdout);
+
+    // Send slow #1 and wait until dispatch thread has popped it and entered enumerate_devices().
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, b"{\"id\":\"q1\",\"op\":\"devices\"}\n")
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::flush(&mut stdin).await.unwrap();
+    wait_for_log_event(
+        &log_file,
+        "enumerate_devices_blocking",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Fill the 2-slot dispatch queue (`q2`, `q3`), then send `q4` (MUST fail immediately!) and
+    // an out-of-band `cancel` for `q2` (MUST succeed immediately without blocking!).
+    tokio::io::AsyncWriteExt::write_all(
+        &mut stdin,
+        concat!(
+            "{\"id\":\"q2\",\"op\":\"ping\"}\n",
+            "{\"id\":\"q3\",\"op\":\"ping\"}\n",
+            "{\"id\":\"q4\",\"op\":\"ping\"}\n",
+            "{\"id\":\"c2\",\"op\":\"cancel\",\"targetId\":\"q2\"}\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    tokio::io::AsyncWriteExt::flush(&mut stdin).await.unwrap();
+
+    let mut saw_queue_full = false;
+    let mut saw_oob_cancel = false;
+    let mut saw_q2_cancelled = false;
+    let mut saw_q3_ok = false;
+    for _ in 0..5 {
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let frame: Value = serde_json::from_str(line.trim()).unwrap();
+        match frame.get("id").and_then(Value::as_str) {
+            Some("q4") => {
+                assert_eq!(frame.get("ok"), Some(&json!(false)));
+                assert!(
+                    frame
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .contains("dispatch queue full"),
+                    "expected dispatch queue full rejection on q4, got {frame}"
+                );
+                saw_queue_full = true;
+            }
+            Some("c2") => {
+                assert_eq!(frame.get("ok"), Some(&json!(true)));
+                saw_oob_cancel = true;
+            }
+            Some("q2") => {
+                assert_eq!(frame.get("ok"), Some(&json!(false)));
+                assert!(
+                    frame
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .contains("cancelled"),
+                    "expected q2 cancelled before dispatch, got {frame}"
+                );
+                saw_q2_cancelled = true;
+            }
+            Some("q3") => {
+                assert_eq!(frame.get("ok"), Some(&json!(true)));
+                saw_q3_ok = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_queue_full && saw_oob_cancel && saw_q2_cancelled && saw_q3_ok,
+        "queue_full={saw_queue_full} oob_cancel={saw_oob_cancel} q2_cancelled={saw_q2_cancelled} q3_ok={saw_q3_ok}"
+    );
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+
+    // 2. Direct Python bookkeeping invariant check on the REAL Worker class:
+    //    - 500 bogus cancels stay strictly <= OMS_FRIDA_MAX_CANCELLED_REQUESTS (4) with FIFO pruning
+    //    - Consumed cancellations are immediately removed from _cancelled_requests
+    //    - Completed pending spawns behind a stuck oldest pending spawn are pruned (never leaking!)
+    //    - Active in-flight pending spawns beyond OMS_FRIDA_MAX_PENDING_SPAWNS (4) fail closed!
+    let check_py = r#"
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("oms_worker_bk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+w = mod.Worker()
+assert w._max_dispatch_queue == 2
+assert w._max_cancelled_requests == 4
+assert w._max_pending_spawns == 4
+
+# Flood 500 bogus cancellations -> strictly bounded to 4 most recent!
+for idx in range(500):
+    w.op_cancel({"targetId": f"bogus-{idx}"})
+    assert len(w._cancelled_requests) <= 4, len(w._cancelled_requests)
+assert list(w._cancelled_requests.keys()) == ["bogus-496", "bogus-497", "bogus-498", "bogus-499"]
+
+# Consuming a cancelled request prunes it immediately.
+assert w._consume_cancelled_request("bogus-499") is True
+assert "bogus-499" not in w._cancelled_requests
+assert len(w._cancelled_requests) == 3
+
+# Register 1 stuck oldest pending spawn + 100 completed spawns behind it -> MUST prune completed
+# spawns behind the stuck entry and never exceed _max_pending_spawns!
+stuck = w._register_pending_spawn("stuck-0", "local", "/ws/stuck")
+for idx in range(100):
+    p = w._register_pending_spawn(f"done-{idx}", "local", "/ws/done")
+    p.done.set()
+    assert len(w._pending_spawns) <= 4, len(w._pending_spawns)
+assert "stuck-0" in w._pending_spawns
+
+# Filling all 4 slots with ACTIVE (in-flight) pending spawns rejects the 5th fail-closed!
+w._register_pending_spawn("active-1", "local", "/ws/a1")
+w._register_pending_spawn("active-2", "local", "/ws/a2")
+w._register_pending_spawn("active-3", "local", "/ws/a3")
+failed = False
+try:
+    w._register_pending_spawn("active-4", "local", "/ws/a4")
+except mod.WorkerError as exc:
+    failed = "pending spawn tracker full" in str(exc)
+assert failed, "active pending spawns beyond cap must fail closed"
+print("BOOKKEEPING_OK")
+"#;
+    let bk_out = std::process::Command::new(&python)
+        .args(["-c", check_py, &worker_path.to_string_lossy()])
+        .env("PYTHONPATH", &site_dir)
+        .env("FAKE_FRIDA_VERSION", "17.17.0")
+        .env("OMS_FRIDA_MAX_DISPATCH_QUEUE", "2")
+        .env("OMS_FRIDA_MAX_CANCELLED_REQUESTS", "4")
+        .env("OMS_FRIDA_MAX_PENDING_SPAWNS", "4")
+        .output()
+        .unwrap();
+    assert!(
+        bk_out.status.success()
+            && String::from_utf8_lossy(&bk_out.stdout).contains("BOOKKEEPING_OK"),
+        "bookkeeping invariant check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&bk_out.stdout),
+        String::from_utf8_lossy(&bk_out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn real_python_worker_executes_actual_js_bounders_end_to_end_over_stdio_rpc() {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let (js_runtime, js_prefix) = find_working_js_runtime_for_e2e();
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    let mut cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    cfg.max_frame_bytes = 4096;
+    cfg.max_rpc_result_bytes = 1024;
+    cfg.allowed_env.push((
+        "FAKE_FRIDA_JS_RUNTIME".to_owned(),
+        js_runtime.to_string_lossy().into_owned(),
+    ));
+    cfg.allowed_env.push((
+        "FAKE_FRIDA_JS_PREFIX".to_owned(),
+        serde_json::to_string(&js_prefix).unwrap(),
+    ));
+
+    let transport = ConfinedStdioWorkerTransport::new(cfg);
+    transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+
+    let attached = transport
+        .request(
+            "attach",
+            json!({ "device": "local", "pid": 42420 }),
+            Duration::from_secs(5),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let sid = attached
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    // 1. Positive eval executes ACTUAL `FRIDA_AGENT_SOURCE` in real JS runtime.
+    let ok_eval = transport
+        .request(
+            "eval",
+            json!({ "session": sid, "source": "({ sum: 20 + 22, tag: 'real-js' })" }),
+            Duration::from_secs(10),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_eval, json!({ "sum": 42, "tag": "real-js" }));
+
+    // 2. Hostile eval expressions fail INSIDE the ACTUAL target JS `measureAndValidateResult`!
+    for (label, expr, expected_err) in [
+        ("huge string", "'A'.repeat(100000)", "eval result exceeded"),
+        (
+            "dag bomb",
+            "(() => { let a = 'x'; for (let i = 0; i < 20; i++) a = [a, a]; return a; })()",
+            "eval result",
+        ),
+        (
+            "toJSON bomb",
+            "({ toJSON() { return 'B'.repeat(100000); } })",
+            "custom toJSON",
+        ),
+        (
+            "lazy getter bomb",
+            "({ get boom() { return 'G'.repeat(100000); } })",
+            "accessor property",
+        ),
+        (
+            "huge ArrayBuffer",
+            "new ArrayBuffer(10 * 1024 * 1024)",
+            "eval result exceeded",
+        ),
+    ] {
+        let err = transport
+            .request(
+                "eval",
+                json!({ "session": sid, "source": expr }),
+                Duration::from_secs(10),
+                &CancelSignal::never(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(expected_err),
+            "end-to-end real-JS eval `{label}` expected `{expected_err}`, got {err:?}"
+        );
+    }
+
+    // 3. Load a real user JS script wrapped by `worker.py`'s `_wrap_user_rpc_script` and invoke
+    //    its exports through real JS runtime!
+    let loaded = transport
+        .request(
+            "load",
+            json!({
+                "session": sid,
+                "source": r#"
+rpc.exports = {
+  echo(v) { return { echoed: v }; },
+  huge_rpc() { return "R".repeat(100000); },
+  async huge_async() { return "Q".repeat(100000); },
+  getter_bomb() { return { get boom() { return "G".repeat(100000); } }; },
+  buf_bomb() { return new Uint8Array(10 * 1024 * 1024); },
+};
+rpc.exports.added_late = () => "L".repeat(100000);
+"#
+            }),
+            Duration::from_secs(10),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    let script_id = loaded.get("id").and_then(Value::as_str).unwrap().to_owned();
+
+    let echo_ok = transport
+        .request(
+            "call",
+            json!({ "script": script_id, "method": "echo", "args": ["hello"] }),
+            Duration::from_secs(10),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(echo_ok, json!({ "echoed": "hello" }));
+
+    for (method, expected_err) in [
+        ("huge_rpc", "rpc result exceeded"),
+        ("huge_async", "rpc result exceeded"),
+        ("getter_bomb", "accessor property"),
+        ("buf_bomb", "rpc result exceeded"),
+        ("added_late", "rpc result exceeded"),
+    ] {
+        let err = transport
+            .request(
+                "call",
+                json!({ "script": script_id, "method": method, "args": [] }),
+                Duration::from_secs(10),
+                &CancelSignal::never(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(expected_err),
+            "end-to-end real-JS RPC `{method}` expected `{expected_err}`, got {err:?}"
+        );
+    }
+
+    transport.shutdown(Duration::from_secs(5)).await.unwrap();
+}
+
+#[tokio::test]
+async fn real_python_worker_cancelling_spawn_queued_behind_slow_op_confirms_pre_spawn_abort() {
+    let Some(python) = find_python3() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let (site_dir, state_file, log_file) = setup_hermetic_site(temp.path());
+
+    // 1. Cancel a `spawn` queued behind a slow `devices` op (longer than shutdown_timeout):
+    //    `op_cancel` MUST immediately confirm `abortedBeforeSpawn: true` without waiting on
+    //    the slow op or falsely triggering recovery / `unconfirmed` diagnostics!
+    let mut cfg = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    cfg.allow_network = true;
+    cfg.allowed_remote_device = Some("tcp://127.0.0.1:27042".to_owned());
+    cfg.shutdown_timeout = Duration::from_millis(600);
+
+    let transport = Arc::new(ConfinedStdioWorkerTransport::new(cfg));
+    transport
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+
+    fs::write(&state_file, json!({ "delay_devices_ms": 5000 }).to_string()).unwrap();
+
+    let t_dev = Arc::clone(&transport);
+    let devices_task = tokio::spawn(async move {
+        t_dev
+            .request(
+                "devices",
+                json!({}),
+                Duration::from_secs(10),
+                &CancelSignal::never(),
+            )
+            .await
+    });
+    wait_for_log_event(
+        &log_file,
+        "enumerate_devices_blocking",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Now enqueue `spawn` while dispatch thread is busy in `devices` for 5s, then cancel after 100ms!
+    let (cancel_tx, cancel_rx) = CancelSignal::channel();
+    let t_spawn = Arc::clone(&transport);
+    let spawn_task = tokio::spawn(async move {
+        t_spawn
+            .request(
+                "spawn",
+                json!({ "device": "127.0.0.1:27042", "program": "/remote/app_queued_cancel" }),
+                Duration::from_secs(10),
+                &cancel_rx,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = cancel_tx.send(true);
+
+    let err = spawn_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, FridaError::Cancelled(_)),
+        "expected Cancelled for queued spawn, got {err:?}"
+    );
+    assert!(
+        !err.to_string().contains("unconfirmed"),
+        "queued pre-invoked spawn cancel MUST confirm pre-spawn abort without unconfirmed warning, got {err:?}"
+    );
+    let _ = devices_task.await;
+
+    let events = read_event_log(&log_file);
+    assert!(
+        !events.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_spawn"))
+                || entry.get("event") == Some(&json!("device_spawn_created_then_hung"))
+        }),
+        "queued cancelled spawn must NEVER invoke device.spawn(): {events:?}"
+    );
+
+    // 2. Also verify pre-spawn prepare blocking LONGER than shutdown_timeout confirms clean abort!
+    let log_file_2 = temp.path().join("slow_prepare_cancel.jsonl");
+    let mut cfg2 = build_hermetic_worker_config(
+        temp.path(),
+        &python,
+        &site_dir,
+        &state_file,
+        &log_file_2,
+        "17.17.0",
+        FridaExecutionMode::CleanEnvProcess,
+    );
+    cfg2.allow_network = true;
+    cfg2.allowed_remote_device = Some("tcp://127.0.0.1:27042".to_owned());
+    cfg2.shutdown_timeout = Duration::from_millis(400);
+
+    let transport2 = Arc::new(ConfinedStdioWorkerTransport::new(cfg2));
+    transport2
+        .ensure_started(Duration::from_secs(10), &CancelSignal::never())
+        .await
+        .unwrap();
+    fs::write(
+        &state_file,
+        json!({ "delay_before_prepare_ms": 5000 }).to_string(),
+    )
+    .unwrap();
+
+    let (prep_cancel_tx, prep_cancel_signal) = CancelSignal::channel();
+    let t_spawn2 = Arc::clone(&transport2);
+    let spawn_task2 = tokio::spawn(async move {
+        t_spawn2
+            .request(
+                "spawn",
+                json!({ "device": "127.0.0.1:27042", "program": "/remote/app_slow_prepare_cancel" }),
+                Duration::from_secs(10),
+                &prep_cancel_signal,
+            )
+            .await
+    });
+    wait_for_log_event(
+        &log_file_2,
+        "device_prepare_blocking",
+        Duration::from_secs(5),
+    )
+    .await;
+    let _ = prep_cancel_tx.send(true);
+
+    let err2 = spawn_task2.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err2, FridaError::Cancelled(_)),
+        "expected Cancelled for slow-prepare spawn, got {err2:?}"
+    );
+    assert!(
+        !err2.to_string().contains("unconfirmed"),
+        "slow-prepare pre-invoked spawn cancel MUST confirm pre-spawn abort without unconfirmed warning, got {err2:?}"
+    );
+    let events2 = read_event_log(&log_file_2);
+    assert!(
+        !events2.iter().any(|entry| {
+            entry.get("event") == Some(&json!("device_spawn"))
+                || entry.get("event") == Some(&json!("device_spawn_created_then_hung"))
+        }),
+        "slow-prepare cancelled spawn must NEVER invoke device.spawn(): {events2:?}"
     );
 }

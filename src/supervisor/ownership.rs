@@ -12,9 +12,11 @@
 //! Foreign OMS sessions are rejected fail-closed (`ForeignOwnerConflict`) on every
 //! session-targeted, script-targeted, hook-targeted, or destructive lifecycle action.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use oms_contracts::{ResourceHandleId, SessionId};
+
+const MAX_DETACHED_SESSION_TOMBSTONES: usize = 256;
 
 use crate::{
     error::FridaError,
@@ -101,6 +103,7 @@ struct ReservedSessionEntry {
 #[derive(Debug, Default)]
 pub struct SessionOwnershipTable {
     sessions: BTreeMap<String, OwnedSessionEntry>,
+    detached_order: VecDeque<String>,
     script_to_session: BTreeMap<String, String>,
     reserved_sessions: BTreeMap<u64, ReservedSessionEntry>,
     next_reservation_id: u64,
@@ -264,8 +267,9 @@ impl SessionOwnershipTable {
         Ok(())
     }
 
-    /// Mark an owned Frida session as detached (retaining creator ownership & origin metadata for
-    /// message fencing, while releasing active session capacity and clearing scripts/hooks).
+    /// Mark an owned Frida session as detached (retaining bounded creator ownership & origin
+    /// metadata for message fencing, while releasing active session capacity and clearing
+    /// scripts/hooks).
     pub fn mark_session_detached(
         &mut self,
         frida_session_id: &str,
@@ -273,7 +277,11 @@ impl SessionOwnershipTable {
         current_generation: Option<u64>,
     ) -> Result<(), FridaError> {
         let _meta = self.session_authority(frida_session_id, caller, current_generation)?;
+        let mut became_detached = false;
         if let Some(entry) = self.sessions.get_mut(frida_session_id) {
+            if entry.active {
+                became_detached = true;
+            }
             entry.active = false;
             if entry.meta.lifecycle_kind == SessionLifecycleKind::SpawnedSuspended {
                 entry.meta.lifecycle_kind = SessionLifecycleKind::SpawnedResumed;
@@ -285,6 +293,20 @@ impl SessionOwnershipTable {
             entry.reserved_scripts.clear();
             entry.hooks.clear();
             entry.reserved_hooks.clear();
+        }
+        if became_detached {
+            self.detached_order.push_back(frida_session_id.to_owned());
+            while self.detached_order.len() > MAX_DETACHED_SESSION_TOMBSTONES {
+                if let Some(oldest_sid) = self.detached_order.pop_front() {
+                    if self
+                        .sessions
+                        .get(&oldest_sid)
+                        .is_some_and(|entry| !entry.active)
+                    {
+                        self.sessions.remove(&oldest_sid);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -532,6 +554,8 @@ impl SessionOwnershipTable {
                 }
             }
         }
+        self.detached_order
+            .retain(|sid| self.sessions.contains_key(sid));
         self.reserved_sessions.retain(|_, entry| {
             entry.worker_scope != *worker_scope
                 || live_generation.is_some_and(|live| entry.worker_generation == live)
@@ -554,6 +578,8 @@ impl SessionOwnershipTable {
                 }
             }
         }
+        self.detached_order
+            .retain(|sid| self.sessions.contains_key(sid));
         self.reserved_sessions
             .retain(|_, entry| entry.worker_generation == live_generation);
     }
@@ -561,6 +587,7 @@ impl SessionOwnershipTable {
     /// Clear all tracked ownership entries and reservations (called after full worker shutdown).
     pub fn clear_all(&mut self) {
         self.sessions.clear();
+        self.detached_order.clear();
         self.script_to_session.clear();
         self.reserved_sessions.clear();
     }
@@ -704,5 +731,34 @@ mod tests {
             table.script_authority("script-1", owner, Some(1)).is_ok(),
             "duplicate script-1 collision must never overwrite original script owner"
         );
+    }
+
+    #[test]
+    fn detached_session_tombstones_are_bounded_and_fifo_pruned() {
+        let mut table = SessionOwnershipTable::default();
+        let owner = SessionId::new(9);
+        let total = MAX_DETACHED_SESSION_TOMBSTONES.saturating_add(40);
+        for idx in 0..total {
+            let sid = format!("session-prune-{idx}");
+            let res_id = table
+                .reserve_session(owner, WorkerScope::Local, 1, 4)
+                .unwrap();
+            table
+                .commit_session_reservation(
+                    res_id,
+                    sid.clone(),
+                    sample_meta(owner, 1, WorkerScope::Local),
+                )
+                .unwrap();
+            table.mark_session_detached(&sid, owner, Some(1)).unwrap();
+        }
+        assert!(
+            table.sessions.len() <= MAX_DETACHED_SESSION_TOMBSTONES,
+            "detached tombstones exceeded cap: {}",
+            table.sessions.len()
+        );
+        assert!(table.peek_session_authority("session-prune-0").is_none());
+        let newest = format!("session-prune-{}", total.saturating_sub(1));
+        assert!(table.peek_session_authority(&newest).is_some());
     }
 }

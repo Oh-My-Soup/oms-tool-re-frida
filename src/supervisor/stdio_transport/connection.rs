@@ -1,5 +1,7 @@
-//! Supervised NDJSON worker connection, bounded reader loop, out-of-band cooperative
-//! cancellation, spawn progress tracking, and graceful-exit-before-SIGKILL teardown.
+//! Supervised NDJSON worker connection, bounded reader loop, two-phase acknowledged spawn
+//! handshake (`spawn_prepared` -> `spawn_commit` -> `spawn_invoking` -> `spawn_created` /
+//! `spawn_aborted` / `spawn_cleaned`), out-of-band cooperative cancellation, bounded in-flight
+//! bookkeeping (`CS-37`), and graceful-exit-before-SIGKILL teardown.
 
 use std::{
     collections::BTreeMap,
@@ -17,30 +19,27 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{Mutex as AsyncMutex, oneshot},
     task::AbortHandle,
+    time::Instant,
 };
 
-use super::StdioWorkerConfig;
+use super::{
+    StdioWorkerConfig,
+    spawn_state::{InFlightSpawnState, SpawnTracker},
+};
 use crate::{
     error::FridaError,
     supervisor::protocol::{
         BoundedEventRing, WorkerInboundFrame, WorkerRequestFrame, parse_worker_frame,
         read_bounded_ndjson_line, validate_worker_ready_info,
     },
-    types::{FridaProcessIdentity, FridaWorkerLiveState, WorkerReadyInfo},
+    types::{FridaWorkerLiveState, WorkerReadyInfo},
 };
 
 const CLEAN_EXIT_WAIT_GRACE: Duration = Duration::from_millis(500);
+const MAX_INFLIGHT_REQUESTS: usize = 128;
 
 pub(super) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
 type PendingMap = BTreeMap<String, oneshot::Sender<Result<serde_json::Value, FridaError>>>;
-
-#[derive(Debug, Clone)]
-pub(super) struct InFlightSpawnState {
-    pub(super) device: String,
-    pub(super) pid: u32,
-    pub(super) process_identity: Option<FridaProcessIdentity>,
-    pub(super) cleaned: bool,
-}
 
 pub(super) enum SupervisedProcess {
     Confined(ConfinedChild),
@@ -78,7 +77,7 @@ pub(super) struct WorkerConnection {
     pub(super) connected_only: bool,
     writer: AsyncMutex<Option<BoxAsyncWrite>>,
     pending: Arc<Mutex<PendingMap>>,
-    in_flight_spawns: Arc<Mutex<BTreeMap<String, InFlightSpawnState>>>,
+    spawns: Arc<SpawnTracker>,
     events: Arc<Mutex<BoundedEventRing>>,
     alive: Arc<AtomicBool>,
     request_counter: AtomicU64,
@@ -100,12 +99,12 @@ impl WorkerConnection {
         timeout: Duration,
         cancel: &CancelSignal,
     ) -> Result<serde_json::Value, FridaError> {
-        self.send_request_tracked(op, params, timeout, cancel)
+        self.send_simple_request(op, params, timeout, cancel)
             .await
             .1
     }
 
-    pub(super) async fn send_request_tracked(
+    async fn send_simple_request(
         &self,
         op: &str,
         params: serde_json::Value,
@@ -130,47 +129,35 @@ impl WorkerConnection {
             Ok(bytes) => bytes,
             Err(error) => return (req_id, Err(error)),
         };
-
         let (reply_tx, reply_rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if pending.len() >= MAX_INFLIGHT_REQUESTS {
+                return (
+                    req_id,
+                    Err(FridaError::LimitExceeded(format!(
+                        "in-flight worker request limit ({MAX_INFLIGHT_REQUESTS}) reached"
+                    ))),
+                );
+            }
             pending.insert(req_id.clone(), reply_tx);
         }
-
-        let write_result = {
-            let mut writer_guard = self.writer.lock().await;
-            if let Some(writer) = writer_guard.as_mut() {
-                match writer.write_all(&encoded).await {
-                    Ok(()) => writer.flush().await,
-                    Err(error) => Err(error),
-                }
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "worker stdin is already closed",
-                ))
-            }
-        };
-        if let Err(error) = write_result {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            pending.remove(&req_id);
-            return (
-                req_id,
-                Err(FridaError::TransportClosed(format!(
-                    "failed writing `{op}` request to Frida worker: {error}"
-                ))),
-            );
+        if let Err(error) = self.write_encoded_frame(&encoded, op).await {
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&req_id);
+            return (req_id, Err(error));
         }
-
+        let deadline = Instant::now() + timeout;
         let mut cancel_watch = cancel.clone();
         let outcome = tokio::select! {
             biased;
             () = cancel_watch.cancelled() => {
-                let mut pending = self
-                    .pending
+                self.pending
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                pending.remove(&req_id);
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&req_id);
                 return (
                     req_id,
                     Err(FridaError::Cancelled(format!(
@@ -178,46 +165,214 @@ impl WorkerConnection {
                     ))),
                 );
             }
-            timed = tokio::time::timeout(timeout, reply_rx) => timed,
-        };
-
-        let result = match outcome {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(_closed)) => Err(FridaError::TransportClosed(format!(
-                "frida worker exited before replying to `{op}`"
-            ))),
-            Err(_elapsed) => {
-                let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                pending.remove(&req_id);
-                Err(FridaError::TimedOut(format!(
-                    "frida `{op}` timed out after {}ms",
-                    timeout.as_millis()
-                )))
+            () = tokio::time::sleep_until(deadline) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&req_id);
+                return (
+                    req_id,
+                    Err(FridaError::TimedOut(format!(
+                        "frida `{op}` timed out after {}ms",
+                        timeout.as_millis()
+                    ))),
+                );
             }
+            reply = reply_rx => reply,
         };
-        (req_id, result)
+        (req_id, unpack_reply(op, outcome))
     }
 
-    fn mark_cleaned_pids_from_reply(&self, reply: &serde_json::Value) {
-        let Some(arr) = reply
-            .get("cleanedPids")
-            .and_then(serde_json::Value::as_array)
-        else {
-            return;
+    async fn write_encoded_frame(&self, encoded: &[u8], op: &str) -> Result<(), FridaError> {
+        let mut writer_guard = self.writer.lock().await;
+        let write_result = if let Some(writer) = writer_guard.as_mut() {
+            match writer.write_all(encoded).await {
+                Ok(()) => writer.flush().await,
+                Err(error) => Err(error),
+            }
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "worker stdin is already closed",
+            ))
         };
-        let mut spawns = self
-            .in_flight_spawns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for item in arr {
-            if let Some(pid) = item.as_u64().and_then(|val| u32::try_from(val).ok()) {
-                for state in spawns.values_mut() {
-                    if state.pid == pid {
-                        state.cleaned = true;
-                    }
+        write_result.map_err(|error| {
+            FridaError::TransportClosed(format!(
+                "failed writing `{op}` request to Frida worker: {error}"
+            ))
+        })
+    }
+
+    pub(super) async fn send_request_tracked(
+        &self,
+        op: &str,
+        mut params: serde_json::Value,
+        timeout: Duration,
+        cancel: &CancelSignal,
+    ) -> (String, Result<serde_json::Value, FridaError>) {
+        if op != "spawn" {
+            return self.send_simple_request(op, params, timeout, cancel).await;
+        }
+        let seq = self.request_counter.fetch_add(1, Ordering::Relaxed);
+        let req_id = format!("req-{seq}");
+        if cancel.is_cancelled() {
+            return (
+                req_id,
+                Err(FridaError::Cancelled(format!(
+                    "frida `{op}` cancelled before dispatch"
+                ))),
+            );
+        }
+
+        let prep_rx = match self
+            .spawns
+            .register_spawn(&req_id, self.generation, seq, &mut params)
+        {
+            Ok(rx) => rx,
+            Err(error) => return (req_id, Err(error)),
+        };
+
+        let frame = match WorkerRequestFrame::new(req_id.clone(), op, params) {
+            Ok(built) => built,
+            Err(error) => {
+                self.spawns.remove_entry(&req_id);
+                return (req_id, Err(error));
+            }
+        };
+        let encoded = match frame.encode_ndjson_line_bounded(self.max_frame_bytes) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.spawns.remove_entry(&req_id);
+                return (req_id, Err(error));
+            }
+        };
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if pending.len() >= MAX_INFLIGHT_REQUESTS {
+                drop(pending);
+                self.spawns.remove_entry(&req_id);
+                return (
+                    req_id,
+                    Err(FridaError::LimitExceeded(format!(
+                        "in-flight worker request limit ({MAX_INFLIGHT_REQUESTS}) reached"
+                    ))),
+                );
+            }
+            pending.insert(req_id.clone(), reply_tx);
+        }
+
+        if let Err(error) = self.write_encoded_frame(&encoded, op).await {
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&req_id);
+            self.spawns.remove_entry(&req_id);
+            return (req_id, Err(error));
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut cancel_watch = cancel.clone();
+
+        let pre_commit_outcome = tokio::select! {
+            biased;
+            () = cancel_watch.cancelled() => Err(FridaError::Cancelled(format!(
+                "frida `{op}` cancelled before spawn commit"
+            ))),
+            () = tokio::time::sleep_until(deadline) => Err(FridaError::TimedOut(format!(
+                "frida `{op}` timed out after {}ms before spawn commit",
+                timeout.as_millis()
+            ))),
+            reply = &mut reply_rx => {
+                return (req_id, unpack_reply(op, reply));
+            }
+            prep = prep_rx => Ok(prep.is_ok()),
+        };
+        match pre_commit_outcome {
+            Err(err) => {
+                self.remove_pending_and_waiter(&req_id);
+                return (req_id, Err(err));
+            }
+            Ok(true) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || cancel.is_cancelled() {
+                    self.remove_pending_and_waiter(&req_id);
+                    let err = if cancel.is_cancelled() {
+                        FridaError::Cancelled(format!("frida `{op}` cancelled before spawn commit"))
+                    } else {
+                        FridaError::TimedOut(format!(
+                            "frida `{op}` timed out after {}ms before spawn commit",
+                            timeout.as_millis()
+                        ))
+                    };
+                    return (req_id, Err(err));
+                }
+                if let Err(commit_err) = self.send_spawn_commit(&req_id, remaining, cancel).await {
+                    self.remove_pending_and_waiter(&req_id);
+                    return (req_id, Err(commit_err));
                 }
             }
+            Ok(false) => {}
         }
+
+        let outcome = tokio::select! {
+            biased;
+            () = cancel_watch.cancelled() => {
+                self.remove_pending_and_waiter(&req_id);
+                return (
+                    req_id,
+                    Err(FridaError::Cancelled(format!(
+                        "frida `{op}` cancelled while awaiting worker reply"
+                    ))),
+                );
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                self.remove_pending_and_waiter(&req_id);
+                return (
+                    req_id,
+                    Err(FridaError::TimedOut(format!(
+                        "frida `{op}` timed out after {}ms",
+                        timeout.as_millis()
+                    ))),
+                );
+            }
+            reply = reply_rx => reply,
+        };
+        self.spawns.remove_waiter(&req_id);
+        (req_id, unpack_reply(op, outcome))
+    }
+
+    async fn send_spawn_commit(
+        &self,
+        target_req_id: &str,
+        remaining: Duration,
+        cancel: &CancelSignal,
+    ) -> Result<(), FridaError> {
+        let reply = self
+            .send_request(
+                "spawn_commit",
+                serde_json::json!({ "targetId": target_req_id }),
+                remaining,
+                cancel,
+            )
+            .await?;
+        let committed = reply
+            .get("committed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if committed {
+            self.spawns.mark_invoking(target_req_id);
+        }
+        Ok(())
+    }
+
+    fn remove_pending_and_waiter(&self, req_id: &str) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(req_id);
+        self.spawns.remove_waiter(req_id);
     }
 
     pub(super) async fn cancel_inflight_request(&self, target_req_id: &str, grace: Duration) {
@@ -241,24 +396,16 @@ impl WorkerConnection {
             )
             .await
         {
-            self.mark_cleaned_pids_from_reply(&reply);
+            self.spawns.apply_control_reply(Some(target_req_id), &reply);
         }
     }
 
     pub(super) fn clear_tracked_spawn(&self, req_id: &str) {
-        let mut spawns = self
-            .in_flight_spawns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        spawns.remove(req_id);
+        self.spawns.remove_entry(req_id);
     }
 
     pub(super) fn take_uncleaned_spawn(&self, req_id: &str) -> Option<InFlightSpawnState> {
-        let mut spawns = self
-            .in_flight_spawns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        spawns.remove(req_id).filter(|state| !state.cleaned)
+        self.spawns.take_uncleaned(req_id)
     }
 
     pub(super) async fn shutdown(&self, timeout: Duration) {
@@ -278,7 +425,7 @@ impl WorkerConnection {
                 )
                 .await
             {
-                self.mark_cleaned_pids_from_reply(&reply);
+                self.spawns.apply_control_reply(None, &reply);
             }
         }
         if let Some(mut writer) = self.writer.lock().await.take() {
@@ -290,6 +437,7 @@ impl WorkerConnection {
         process.wait_then_kill_and_reap(wait_grace).await;
         self.reader_task.abort();
         fail_all_pending(&self.pending, "frida worker shut down");
+        self.spawns.clear_all_waiters();
         if let Some(dir) = &self.worker_dir {
             drop(std::fs::remove_dir_all(dir));
         }
@@ -317,6 +465,18 @@ impl Drop for WorkerConnection {
     }
 }
 
+fn unpack_reply(
+    op: &str,
+    outcome: Result<Result<serde_json::Value, FridaError>, oneshot::error::RecvError>,
+) -> Result<serde_json::Value, FridaError> {
+    match outcome {
+        Ok(reply) => reply,
+        Err(_closed) => Err(FridaError::TransportClosed(format!(
+            "frida worker exited before replying to `{op}`"
+        ))),
+    }
+}
+
 pub(super) struct StreamConnectContext<'a> {
     pub(super) generation: u64,
     pub(super) process: SupervisedProcess,
@@ -336,8 +496,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let in_flight_spawns: Arc<Mutex<BTreeMap<String, InFlightSpawnState>>> =
-        Arc::new(Mutex::new(BTreeMap::new()));
+    let spawns = Arc::new(SpawnTracker::default());
     let events = Arc::new(Mutex::new(BoundedEventRing::new(
         ctx.config.max_buffered_messages,
         ctx.config.max_buffered_event_bytes,
@@ -348,7 +507,7 @@ where
     let connected_only = ctx.process.is_connected_only();
 
     let reader_pending = Arc::clone(&pending);
-    let reader_spawns = Arc::clone(&in_flight_spawns);
+    let reader_spawns = Arc::clone(&spawns);
     let reader_events = Arc::clone(&events);
     let reader_alive = Arc::clone(&alive);
     let shared_live_state = Arc::clone(&ctx.last_live);
@@ -381,45 +540,12 @@ where
                             drop(tx.send(reply));
                         }
                     }
-                    WorkerInboundFrame::SpawnCreated {
-                        request_id,
-                        device,
-                        pid,
-                        process_identity,
-                    } => {
-                        let mut spawns =
-                            reader_spawns.lock().unwrap_or_else(PoisonError::into_inner);
-                        let already_cleaned = spawns
-                            .get(&request_id)
-                            .is_some_and(|existing| existing.cleaned);
-                        spawns.insert(
-                            request_id,
-                            InFlightSpawnState {
-                                device,
-                                pid,
-                                process_identity,
-                                cleaned: already_cleaned,
-                            },
-                        );
-                    }
-                    WorkerInboundFrame::SpawnCleaned { request_id, pid } => {
-                        let mut spawns =
-                            reader_spawns.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(entry) = spawns.get_mut(&request_id) {
-                            if entry.pid == pid {
-                                entry.cleaned = true;
-                            }
-                        } else {
-                            spawns.insert(
-                                request_id,
-                                InFlightSpawnState {
-                                    device: String::new(),
-                                    pid,
-                                    process_identity: None,
-                                    cleaned: true,
-                                },
-                            );
-                        }
+                    frame @ (WorkerInboundFrame::SpawnPrepared { .. }
+                    | WorkerInboundFrame::SpawnInvoking { .. }
+                    | WorkerInboundFrame::SpawnAborted { .. }
+                    | WorkerInboundFrame::SpawnCreated { .. }
+                    | WorkerInboundFrame::SpawnCleaned { .. }) => {
+                        reader_spawns.apply_inbound_frame(frame);
                     }
                     WorkerInboundFrame::Event { record, .. } => {
                         let mut ring = reader_events.lock().unwrap_or_else(PoisonError::into_inner);
@@ -438,6 +564,7 @@ where
                         .unwrap_or_else(PoisonError::into_inner)
                         .running = false;
                     fail_all_pending(&reader_pending, "Frida worker stdout closed (EOF)");
+                    reader_spawns.clear_all_waiters();
                     break;
                 }
                 Err(error) => {
@@ -447,6 +574,7 @@ where
                         .unwrap_or_else(PoisonError::into_inner)
                         .running = false;
                     fail_all_pending(&reader_pending, &error.to_string());
+                    reader_spawns.clear_all_waiters();
                     break;
                 }
             }
@@ -460,7 +588,7 @@ where
         connected_only,
         writer: AsyncMutex::new(Some(writer)),
         pending,
-        in_flight_spawns,
+        spawns,
         events,
         alive,
         request_counter: AtomicU64::new(1),

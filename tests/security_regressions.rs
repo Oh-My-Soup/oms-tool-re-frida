@@ -1792,32 +1792,19 @@ async fn custom_transport_forces_privileged_service_even_under_os_confined_execu
 
 #[test]
 fn resident_agent_and_worker_enforce_preallocation_rpc_and_eval_result_bounds() {
+    // Structural invariants complementing the full executable JS/Frida allocation regressions
+    // in `tests/js_bounder_tests.rs` and `tests/real_worker_tests.rs`.
     assert!(
         !FRIDA_AGENT_SOURCE.contains("JSON.stringify(result)"),
         "resident agent must validate eval results BEFORE calling JSON.stringify"
     );
-    assert!(FRIDA_AGENT_SOURCE.contains("measureAndValidateResult("));
-    assert!(FRIDA_AGENT_SOURCE.contains("utf8ByteLenBounded("));
-    assert!(FRIDA_AGENT_SOURCE.contains("MAX_RESULT_DEPTH"));
-    assert!(FRIDA_AGENT_SOURCE.contains("MAX_RESULT_NODES"));
-    assert!(FRIDA_AGENT_SOURCE.contains("item.byteLength"));
-    assert!(FRIDA_AGENT_SOURCE.contains("typeof item.toJSON === 'function'"));
-    assert!(FRIDA_AGENT_SOURCE.contains("Promise.resolve(result).then("));
-    assert!(FRIDA_AGENT_SOURCE.contains("Object.create(null)"));
-    assert!(FRIDA_AGENT_SOURCE.contains("Date.prototype.toISOString.call("));
-    assert!(FRIDA_AGENT_SOURCE.contains("ArrayBuffer.prototype.slice.call("));
-    assert!(FRIDA_AGENT_SOURCE.contains("nested ArrayBuffer is rejected"));
-    assert!(FRIDA_AGENT_SOURCE.contains("code < 0x20"));
-    assert!(FRIDA_AGENT_SOURCE.contains("typeof item.name === 'string'"));
-
-    assert!(FRIDA_WORKER_SCRIPT.contains("def _wrap_user_rpc_script("));
-    assert!(FRIDA_WORKER_SCRIPT.contains("__omsBoundResult("));
-    assert!(FRIDA_WORKER_SCRIPT.contains("new WeakSet()"));
-    assert!(!FRIDA_WORKER_SCRIPT.contains(".__omsBounded"));
-    assert!(FRIDA_WORKER_SCRIPT.contains("defineProperty(obj, prop, desc)"));
-    assert!(FRIDA_WORKER_SCRIPT.contains("setPrototypeOf()"));
-    assert!(FRIDA_WORKER_SCRIPT.contains("Object.defineProperty(rpc, 'exports'"));
-    assert!(FRIDA_WORKER_SCRIPT.contains("Promise.resolve(out).then("));
-    assert!(FRIDA_WORKER_SCRIPT.contains("def _check_result_bounds("));
+    assert!(
+        !FRIDA_WORKER_SCRIPT.contains(".__omsBounded"),
+        "RPC export wrapper must track wrapped functions via WeakSet, not a spoofable property"
+    );
     assert!(FRIDA_WORKER_SCRIPT.contains("PINNED_FRIDA_DEPENDENCY = \"frida==17.17.0\""));
+    assert!(FRIDA_WORKER_SCRIPT.contains("HARD_MAX_DISPATCH_QUEUE = 64"));
+    assert!(FRIDA_WORKER_SCRIPT.contains("HARD_MAX_CANCELLED_REQUESTS = 256"));
+    assert!(FRIDA_WORKER_SCRIPT.contains("HARD_MAX_PENDING_SPAWNS = 64"));
+    assert!(FRIDA_WORKER_SCRIPT.contains("SPAWN_TOKEN_ENV_VAR = \"OMS_FRIDA_SPAWN_TOKEN\""));
 }

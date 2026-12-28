@@ -7,6 +7,9 @@ Hosts Frida sessions over newline-delimited JSON on stdio:
   worker -> host   {"id": "<str>", "ok": true, "result": <json>}
                    {"id": "<str>", "ok": false, "error": "..."}
   worker -> host   {"event": "message", "record": {...}}
+  worker -> host   {"event": "spawn_prepared", "requestId": "<str>", "device": "<str>", "program": "<str>", "spawnToken": "<str>", "preSpawnPids": [...], "preSpawnTruncated": false}
+  worker -> host   {"event": "spawn_invoking", "requestId": "<str>", "device": "<str>", "spawnToken": "<str>"}
+  worker -> host   {"event": "spawn_aborted", "requestId": "<str>", "phase": "<str>"}
   worker -> host   {"event": "spawn_created", "requestId": "<str>", "device": "<str>", "pid": 123, ...}
   worker -> host   {"event": "spawn_cleaned", "requestId": "<str>", "pid": 123}
 """
@@ -18,12 +21,13 @@ import base64
 import json
 import os
 import queue
+import secrets
 import select
 import signal
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Any
 
 import frida
@@ -49,6 +53,15 @@ HARD_MAX_CALL_ARGS = 32
 HARD_MAX_CALL_ARGS_BYTES = 64 * 1024
 HARD_MAX_CALL_ARG_DEPTH = 16
 HARD_MAX_ERROR_BYTES = 4096
+HARD_MAX_DISPATCH_QUEUE = 64
+HARD_MAX_CANCELLED_REQUESTS = 256
+HARD_MAX_PENDING_SPAWNS = 64
+HARD_MAX_PRE_SPAWN_PIDS = 256
+HARD_MAX_REQUEST_ID_BYTES = 128
+HARD_MAX_RETAINED_SESSIONS = 128
+HARD_MAX_CACHED_DEVICES = 32
+SPAWN_TOKEN_ENV_VAR = "OMS_FRIDA_SPAWN_TOKEN"
+SPAWN_COMMIT_TIMEOUT_SECS = 5.0
 
 
 def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:

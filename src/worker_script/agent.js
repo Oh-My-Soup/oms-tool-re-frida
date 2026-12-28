@@ -14,7 +14,44 @@ const MAX_EVAL_RESULT_BYTES = 64 * 1024;
 const MAX_RESULT_DEPTH = 32;
 const MAX_RESULT_NODES = 4096;
 
-const hooks = new Map();
+// Capture clean built-in intrinsics BEFORE any user `eval` can tamper with globals or prototypes.
+const _ArrayIsArray = Array.isArray;
+const _ObjectKeys = Object.keys;
+const _ObjectCreate = Object.create;
+const _ObjectGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+const _ObjectGetProtoOf = Object.getPrototypeOf;
+const _ArrayBuffer = ArrayBuffer;
+const _ArrayBufferIsView = ArrayBuffer.isView;
+const _ArrayBufferSlice = ArrayBuffer.prototype.slice;
+const _ArrayBufferByteLength = _ObjectGetOwnPropDesc(ArrayBuffer.prototype, 'byteLength').get;
+const _TypedArrayProto = _ObjectGetProtoOf(Uint8Array.prototype);
+const _TypedArrayBuffer = _ObjectGetOwnPropDesc(_TypedArrayProto, 'buffer').get;
+const _TypedArrayByteOffset = _ObjectGetOwnPropDesc(_TypedArrayProto, 'byteOffset').get;
+const _TypedArrayByteLength = _ObjectGetOwnPropDesc(_TypedArrayProto, 'byteLength').get;
+const _DataView = DataView;
+const _DataViewBuffer = _ObjectGetOwnPropDesc(DataView.prototype, 'buffer').get;
+const _DataViewByteOffset = _ObjectGetOwnPropDesc(DataView.prototype, 'byteOffset').get;
+const _DataViewByteLength = _ObjectGetOwnPropDesc(DataView.prototype, 'byteLength').get;
+const _Date = Date;
+const _DateToISOString = Date.prototype.toISOString;
+const _Error = Error;
+const _Map = Map;
+const _Set = Set;
+const _SetHas = Set.prototype.has;
+const _SetAdd = Set.prototype.add;
+const _SetDelete = Set.prototype.delete;
+const _PromiseResolve = Promise.resolve.bind(Promise);
+const _PromiseThen = Promise.prototype.then;
+const _Number = Number;
+const _NumberIsFinite = Number.isFinite;
+const _MathMax = Math.max;
+const _MathMin = Math.min;
+const _MathFloor = Math.floor;
+const _String = String;
+const _BigInt = typeof BigInt === 'function' ? BigInt : null;
+const _BigIntToString = typeof BigInt === 'function' ? BigInt.prototype.toString : null;
+
+const hooks = new _Map();
 let nextHookId = 1;
 
 function utf8ByteLenBounded(text, budget) {
@@ -48,23 +85,59 @@ function utf8ByteLenBounded(text, budget) {
   return bytes;
 }
 
+function lookupPropDescriptor(obj, key, label) {
+  let cursor = obj;
+  let hops = 0;
+  while (cursor !== null && cursor !== undefined) {
+    if (hops >= 32) {
+      throw new _Error(`${label} prototype chain depth exceeded cap 32`);
+    }
+    const desc = _ObjectGetOwnPropDesc(cursor, key);
+    if (desc !== undefined) {
+      return desc;
+    }
+    cursor = _ObjectGetProtoOf(cursor);
+    hops++;
+  }
+  return undefined;
+}
+
+function hasToJsonProperty(obj) {
+  const desc = lookupPropDescriptor(obj, 'toJSON', 'eval result');
+  return desc !== undefined && ('get' in desc || 'set' in desc || typeof desc.value === 'function');
+}
+
+function isSafeThenable(value, label) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+    return false;
+  }
+  const desc = lookupPropDescriptor(value, 'then', label);
+  if (desc === undefined) {
+    return false;
+  }
+  if ('get' in desc || 'set' in desc) {
+    throw new _Error(`${label} with accessor then property is rejected to prevent lazy unbounded allocation`);
+  }
+  return typeof desc.value === 'function';
+}
+
 function measureAndValidateResult(value, maxBytes) {
-  const state = { remaining: maxBytes, nodes: 0, ancestors: new Set() };
+  const state = { remaining: maxBytes, nodes: 0, ancestors: new _Set() };
 
   function consume(cost) {
     state.remaining -= cost;
     if (state.remaining < 0) {
-      throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+      throw new _Error(`eval result exceeded ${maxBytes} byte cap`);
     }
   }
 
   function visit(item, depth) {
     if (depth > MAX_RESULT_DEPTH) {
-      throw new Error(`eval result nesting depth exceeded cap ${MAX_RESULT_DEPTH}`);
+      throw new _Error(`eval result nesting depth exceeded cap ${MAX_RESULT_DEPTH}`);
     }
     state.nodes++;
     if (state.nodes > MAX_RESULT_NODES) {
-      throw new Error(`eval result node count exceeded cap ${MAX_RESULT_NODES}`);
+      throw new _Error(`eval result node count exceeded cap ${MAX_RESULT_NODES}`);
     }
     if (item === undefined || item === null) {
       consume(4);
@@ -76,20 +149,21 @@ function measureAndValidateResult(value, maxBytes) {
       return item;
     }
     if (kind === 'number') {
-      consume(Number.isFinite(item) ? String(item).length : 4);
+      consume(_NumberIsFinite(item) ? _String(item).length : 4);
       return item;
     }
     if (kind === 'bigint') {
       const abs = item < 0n ? -item : item;
-      if (abs >= (1n << 4096n)) {
-        throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+      const maxBits = _MathMax(64, _MathMin(4096, state.remaining * 4));
+      if (_BigInt !== null && abs >= (1n << _BigInt(maxBits))) {
+        throw new _Error(`eval result exceeded ${maxBytes} byte cap`);
       }
-      const text = item.toString();
+      const text = _BigIntToString ? _BigIntToString.call(item) : item.toString();
       consume(text.length + 2);
       return text;
     }
     if (kind === 'string') {
-      const len = utf8ByteLenBounded(item, Math.max(0, state.remaining - 2));
+      const len = utf8ByteLenBounded(item, _MathMax(0, state.remaining - 2));
       consume(len + 2);
       return item;
     }
@@ -97,8 +171,8 @@ function measureAndValidateResult(value, maxBytes) {
       consume(4);
       return null;
     }
-    if (item instanceof Date) {
-      const iso = Date.prototype.toISOString.call(item);
+    if (item instanceof _Date) {
+      const iso = _DateToISOString.call(item);
       consume(iso.length + 2);
       return iso;
     }
@@ -107,83 +181,105 @@ function measureAndValidateResult(value, maxBytes) {
       consume(ptrText.length + 2);
       return ptrText;
     }
-    if (typeof item.toJSON === 'function') {
-      throw new Error('eval result with custom toJSON is rejected to prevent unbounded serialization');
+    if (hasToJsonProperty(item)) {
+      throw new _Error('eval result with custom toJSON is rejected to prevent unbounded serialization');
     }
-    if (item instanceof ArrayBuffer) {
+    if (item instanceof _ArrayBuffer) {
       if (depth > 0) {
-        throw new Error('eval result nested ArrayBuffer is rejected to prevent unbounded JSON expansion');
+        throw new _Error('eval result nested ArrayBuffer is rejected to prevent unbounded JSON expansion');
       }
-      const cost = item.byteLength * 5 + 4;
+      const byteLen = _ArrayBufferByteLength.call(item);
+      const cost = byteLen * 5 + 4;
       if (cost > state.remaining) {
-        throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+        throw new _Error(`eval result exceeded ${maxBytes} byte cap`);
       }
       consume(cost);
-      return ArrayBuffer.prototype.slice.call(item, 0, item.byteLength);
+      return _ArrayBufferSlice.call(item, 0, byteLen);
     }
-    if (ArrayBuffer.isView(item)) {
+    if (_ArrayBufferIsView(item)) {
       if (depth > 0) {
-        throw new Error('eval result nested TypedArray/DataView is rejected to prevent unbounded JSON expansion');
+        throw new _Error('eval result nested TypedArray/DataView is rejected to prevent unbounded JSON expansion');
       }
-      const cost = item.byteLength * 5 + 4;
+      const isDv = item instanceof _DataView;
+      const byteLen = isDv ? _DataViewByteLength.call(item) : _TypedArrayByteLength.call(item);
+      const byteOffset = isDv ? _DataViewByteOffset.call(item) : _TypedArrayByteOffset.call(item);
+      const buf = isDv ? _DataViewBuffer.call(item) : _TypedArrayBuffer.call(item);
+      const cost = byteLen * 5 + 4;
       if (cost > state.remaining) {
-        throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+        throw new _Error(`eval result exceeded ${maxBytes} byte cap`);
       }
       consume(cost);
-      return ArrayBuffer.prototype.slice.call(item.buffer, item.byteOffset, item.byteOffset + item.byteLength);
+      return _ArrayBufferSlice.call(buf, byteOffset, byteOffset + byteLen);
     }
-    if (state.ancestors.has(item)) {
-      throw new Error('eval result contains circular reference');
+    if (_SetHas.call(state.ancestors, item)) {
+      throw new _Error('eval result contains circular reference');
     }
-    if (Array.isArray(item)) {
-      if (item.length > MAX_RESULT_NODES || item.length > state.remaining) {
-        throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+    if (_ArrayIsArray(item)) {
+      const arrLen = item.length;
+      if (typeof arrLen !== 'number' || arrLen < 0 || arrLen > MAX_RESULT_NODES || arrLen > state.remaining) {
+        throw new _Error(`eval result exceeded ${maxBytes} byte cap`);
       }
-      state.ancestors.add(item);
+      _SetAdd.call(state.ancestors, item);
       try {
         consume(2);
         const out = [];
-        for (let idx = 0; idx < item.length; idx++) {
+        for (let idx = 0; idx < arrLen; idx++) {
           if (idx > 0) consume(1);
-          out.push(visit(item[idx], depth + 1));
+          const elemDesc = _ObjectGetOwnPropDesc(item, idx);
+          if (elemDesc !== undefined && ('get' in elemDesc || 'set' in elemDesc)) {
+            throw new _Error('eval result with accessor property is rejected to prevent lazy unbounded allocation');
+          }
+          const elemVal = elemDesc !== undefined ? elemDesc.value : undefined;
+          out.push(visit(elemVal, depth + 1));
         }
         return out;
       } finally {
-        state.ancestors.delete(item);
+        _SetDelete.call(state.ancestors, item);
       }
     }
-    if (item instanceof Error) {
-      const errName = typeof item.name === 'string' ? item.name.slice(0, 128) : 'Error';
-      const msg = typeof item.message === 'string' ? item.message : 'Error';
-      const nameBytes = utf8ByteLenBounded(errName, Math.max(0, state.remaining - 24));
+    if (item instanceof _Error) {
+      const nameDesc = lookupPropDescriptor(item, 'name', 'eval result');
+      if (nameDesc !== undefined && ('get' in nameDesc || 'set' in nameDesc)) {
+        throw new _Error('eval result with accessor property is rejected to prevent lazy unbounded allocation');
+      }
+      const msgDesc = lookupPropDescriptor(item, 'message', 'eval result');
+      if (msgDesc !== undefined && ('get' in msgDesc || 'set' in msgDesc)) {
+        throw new _Error('eval result with accessor property is rejected to prevent lazy unbounded allocation');
+      }
+      const rawName = nameDesc !== undefined ? nameDesc.value : 'Error';
+      const rawMsg = msgDesc !== undefined ? msgDesc.value : 'Error';
+      const errName = typeof rawName === 'string' ? rawName.slice(0, 128) : 'Error';
+      const msg = typeof rawMsg === 'string' ? rawMsg : 'Error';
+      const nameBytes = utf8ByteLenBounded(errName, _MathMax(0, state.remaining - 24));
       consume(nameBytes + 12);
-      const msgBytes = utf8ByteLenBounded(msg, Math.max(0, state.remaining - 12));
+      const msgBytes = utf8ByteLenBounded(msg, _MathMax(0, state.remaining - 12));
       consume(msgBytes + 12);
-      const errOut = Object.create(null);
+      const errOut = _ObjectCreate(null);
       errOut.name = errName;
       errOut.message = msg;
       return errOut;
     }
-    if (item instanceof Map || item instanceof Set) {
-      if (item.size > state.remaining) {
-        throw new Error(`eval result exceeded ${maxBytes} byte cap`);
-      }
-      throw new Error('eval result Map/Set must be converted to a bounded plain array or object');
+    if (item instanceof _Map || item instanceof _Set) {
+      throw new _Error('eval result Map/Set must be converted to a bounded plain array or object');
     }
-    const keys = Object.keys(item);
+    const keys = _ObjectKeys(item);
     if (keys.length > MAX_RESULT_NODES || keys.length * 4 > state.remaining) {
-      throw new Error(`eval result exceeded ${maxBytes} byte cap`);
+      throw new _Error(`eval result exceeded ${maxBytes} byte cap`);
     }
-    state.ancestors.add(item);
+    _SetAdd.call(state.ancestors, item);
     try {
       consume(2);
-      const out = Object.create(null);
+      const out = _ObjectCreate(null);
       for (let idx = 0; idx < keys.length; idx++) {
         if (idx > 0) consume(1);
         const key = keys[idx];
-        const keyBytes = utf8ByteLenBounded(key, Math.max(0, state.remaining - 3));
+        const keyBytes = utf8ByteLenBounded(key, _MathMax(0, state.remaining - 3));
         consume(keyBytes + 3);
-        const propVal = item[key];
+        const propDesc = _ObjectGetOwnPropDesc(item, key);
+        if (propDesc !== undefined && ('get' in propDesc || 'set' in propDesc)) {
+          throw new _Error('eval result with accessor property is rejected to prevent lazy unbounded allocation');
+        }
+        const propVal = propDesc !== undefined ? propDesc.value : undefined;
         if (typeof propVal === 'undefined' || typeof propVal === 'function' || typeof propVal === 'symbol') {
           continue;
         }
@@ -191,7 +287,7 @@ function measureAndValidateResult(value, maxBytes) {
       }
       return out;
     } finally {
-      state.ancestors.delete(item);
+      _SetDelete.call(state.ancestors, item);
     }
   }
 
@@ -519,18 +615,16 @@ rpc.exports = {
   },
 
   evaluate(source, maxBytes) {
-    const requested = Number(maxBytes);
+    const requested = _Number(maxBytes);
     const cap =
-      Number.isFinite(requested) && requested >= 256
-        ? Math.min(Math.floor(requested), MAX_EVAL_RESULT_BYTES)
+      _NumberIsFinite(requested) && requested >= 256
+        ? _MathMin(_MathFloor(requested), MAX_EVAL_RESULT_BYTES)
         : MAX_EVAL_RESULT_BYTES;
     const result = (0, eval)(source);
-    if (
-      result !== null &&
-      (typeof result === 'object' || typeof result === 'function') &&
-      typeof result.then === 'function'
-    ) {
-      return Promise.resolve(result).then(resolved => measureAndValidateResult(resolved, cap));
+    if (isSafeThenable(result, 'eval result')) {
+      return _PromiseThen.call(_PromiseResolve(result), resolved =>
+        measureAndValidateResult(resolved, cap)
+      );
     }
     return measureAndValidateResult(result, cap);
   },

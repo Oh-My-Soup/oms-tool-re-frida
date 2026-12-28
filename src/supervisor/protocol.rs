@@ -144,6 +144,9 @@ pub fn validate_worker_ready_info(ready: &WorkerReadyInfo) -> Result<(), FridaEr
     Ok(())
 }
 
+/// Maximum number of pre-spawn matching PIDs carried on one `spawn_prepared` handshake frame.
+pub const MAX_PRE_SPAWN_PIDS: usize = 256;
+
 /// Decoded inbound frame emitted by the Frida stdio worker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkerInboundFrame {
@@ -154,6 +157,24 @@ pub enum WorkerInboundFrame {
         result: Option<serde_json::Value>,
         error: Option<String>,
     },
+    /// Pre-spawn acknowledgment carrying the spawn correlation token and pre-spawn PID baseline
+    /// BEFORE `device.spawn` is invoked.
+    SpawnPrepared {
+        request_id: String,
+        device: String,
+        program: String,
+        spawn_token: String,
+        pre_spawn_pids: Vec<u32>,
+        pre_spawn_truncated: bool,
+    },
+    /// Progress event emitted immediately after host `spawn_commit` and before `device.spawn`.
+    SpawnInvoking {
+        request_id: String,
+        device: String,
+        spawn_token: String,
+    },
+    /// Confirmation that `spawn` aborted cleanly before creating a suspended target process.
+    SpawnAborted { request_id: String, phase: String },
     /// Cancellation-safe spawn progress event emitted immediately after `device.spawn` returns.
     SpawnCreated {
         request_id: String,
@@ -185,6 +206,92 @@ pub fn parse_worker_frame(line: &str) -> WorkerInboundFrame {
         return WorkerInboundFrame::Noise;
     };
     if let Some(event_name) = obj.get("event").and_then(serde_json::Value::as_str) {
+        if event_name == "spawn_prepared" {
+            let request_id = obj
+                .get("requestId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let device = obj
+                .get("device")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("local")
+                .to_owned();
+            let program = obj
+                .get("program")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let spawn_token = obj
+                .get("spawnToken")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let pre_spawn_pids: Vec<u32> = obj
+                .get("preSpawnPids")
+                .and_then(serde_json::Value::as_array)
+                .map_or_default(|items| {
+                    items
+                        .iter()
+                        .take(MAX_PRE_SPAWN_PIDS)
+                        .filter_map(|val| val.as_u64().and_then(|num| u32::try_from(num).ok()))
+                        .collect()
+                });
+            let pre_spawn_truncated = obj
+                .get("preSpawnTruncated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if let (Some(req_id), Some(token)) = (request_id, spawn_token) {
+                return WorkerInboundFrame::SpawnPrepared {
+                    request_id: req_id,
+                    device,
+                    program,
+                    spawn_token: token,
+                    pre_spawn_pids,
+                    pre_spawn_truncated,
+                };
+            }
+            return WorkerInboundFrame::Noise;
+        }
+        if event_name == "spawn_invoking" {
+            let request_id = obj
+                .get("requestId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let device = obj
+                .get("device")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("local")
+                .to_owned();
+            let spawn_token = obj
+                .get("spawnToken")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let (Some(req_id), Some(token)) = (request_id, spawn_token) {
+                return WorkerInboundFrame::SpawnInvoking {
+                    request_id: req_id,
+                    device,
+                    spawn_token: token,
+                };
+            }
+            return WorkerInboundFrame::Noise;
+        }
+        if event_name == "spawn_aborted" {
+            let request_id = obj
+                .get("requestId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let phase = obj
+                .get("phase")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("before_spawn")
+                .to_owned();
+            if let Some(req_id) = request_id {
+                return WorkerInboundFrame::SpawnAborted {
+                    request_id: req_id,
+                    phase,
+                };
+            }
+            return WorkerInboundFrame::Noise;
+        }
         if event_name == "spawn_created" {
             let request_id = obj
                 .get("requestId")
@@ -493,5 +600,51 @@ mod tests {
         assert_eq!(ring.len(), 2);
         assert_eq!(ring.events_seen(), 4);
         assert_eq!(ring.dropped_events(), 2);
+    }
+
+    #[test]
+    fn spawn_protocol_frames_parse_and_bound_pre_spawn_pids() {
+        let many_pids: Vec<u32> = (1..=300).collect();
+        let prepared_json = serde_json::json!({
+            "event": "spawn_prepared",
+            "requestId": "req-7",
+            "device": "127.0.0.1:27042",
+            "program": "/remote/app",
+            "spawnToken": "oms-spawn-0123456789abcdef0123456789abcdef",
+            "preSpawnPids": many_pids,
+            "preSpawnTruncated": true,
+        })
+        .to_string();
+        match parse_worker_frame(&prepared_json) {
+            WorkerInboundFrame::SpawnPrepared {
+                request_id,
+                device,
+                program,
+                spawn_token,
+                pre_spawn_pids,
+                pre_spawn_truncated,
+            } => {
+                assert_eq!(request_id, "req-7");
+                assert_eq!(device, "127.0.0.1:27042");
+                assert_eq!(program, "/remote/app");
+                assert!(spawn_token.starts_with("oms-spawn-"));
+                assert_eq!(pre_spawn_pids.len(), MAX_PRE_SPAWN_PIDS);
+                assert!(pre_spawn_truncated);
+            }
+            other => panic!("expected SpawnPrepared, got {other:?}"),
+        }
+
+        let invoking_json = r#"{"event":"spawn_invoking","requestId":"req-7","device":"127.0.0.1:27042","spawnToken":"oms-spawn-abc"}"#;
+        assert!(matches!(
+            parse_worker_frame(invoking_json),
+            WorkerInboundFrame::SpawnInvoking { .. }
+        ));
+
+        let aborted_json =
+            r#"{"event":"spawn_aborted","requestId":"req-7","phase":"before_spawn"}"#;
+        assert!(matches!(
+            parse_worker_frame(aborted_json),
+            WorkerInboundFrame::SpawnAborted { ref phase, .. } if phase == "before_spawn"
+        ));
     }
 }

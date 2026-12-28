@@ -155,30 +155,174 @@ class Worker(WorkerBase):
         program = req.get("program")
         if not program:
             raise WorkerError("spawn requires program")
-        req_id = str(req.get("id") or self._next_id("spawn"))
+        req_id = _normalize_request_id(req.get("id")) or self._next_id("spawn")
+        argv = [str(item) for item in (req.get("args") or [])]
+        raw_token = req.get("spawnToken")
+        spawn_token = (
+            str(raw_token).strip()
+            if isinstance(raw_token, str) and 8 <= len(raw_token.strip()) <= 128
+            else f"oms-spawn-{secrets.token_hex(16)}"
+        )
         with self._state_lock:
             pending = self._pending_spawns.get(req_id)
         if pending is None:
-            pending = self._register_pending_spawn(req_id, str(device_key), str(program))
+            pending = self._register_pending_spawn(
+                req_id,
+                str(device_key),
+                str(program),
+                args=argv,
+                spawn_token=spawn_token,
+            )
+        else:
+            with pending.lock:
+                pending.args = argv
+                if isinstance(raw_token, str) and 8 <= len(raw_token.strip()) <= 128:
+                    pending.spawn_token = raw_token.strip()
 
         try:
             if pending.cancelled.is_set() or self._shutting_down.is_set():
+                emit_aborted = False
+                with pending.lock:
+                    if not pending.aborted_before_spawn:
+                        pending.aborted_before_spawn = True
+                        emit_aborted = True
+                if emit_aborted:
+                    self._emit(
+                        {
+                            "event": "spawn_aborted",
+                            "requestId": pending.request_id,
+                            "phase": "before_spawn",
+                        }
+                    )
                 raise WorkerError("spawn cancelled before creating process")
 
             device = self._device(device_key)
+            pre_spawn_pids, pre_spawn_truncated = self._capture_pre_spawn_pids(
+                device, str(program)
+            )
             with pending.lock:
                 pending.device = device
-            argv = req.get("args") or []
+                pending.pre_spawn_pids = set(pre_spawn_pids)
+                pending.pre_spawn_truncated = pre_spawn_truncated
+                token_for_spawn = pending.spawn_token
+
+            if pending.cancelled.is_set() or self._shutting_down.is_set():
+                emit_aborted = False
+                with pending.lock:
+                    if not pending.aborted_before_spawn:
+                        pending.aborted_before_spawn = True
+                        emit_aborted = True
+                if emit_aborted:
+                    self._emit(
+                        {
+                            "event": "spawn_aborted",
+                            "requestId": pending.request_id,
+                            "phase": "before_spawn",
+                        }
+                    )
+                raise WorkerError("spawn cancelled before creating process")
+
+            # Two-phase acknowledged spawn handshake: report pre-spawn baseline + correlation
+            # token and await host `spawn_commit` before ever invoking `device.spawn()`.
+            self._emit(
+                {
+                    "event": "spawn_prepared",
+                    "requestId": pending.request_id,
+                    "device": str(device_key),
+                    "program": str(program),
+                    "spawnToken": token_for_spawn,
+                    "preSpawnPids": pre_spawn_pids,
+                    "preSpawnTruncated": pre_spawn_truncated,
+                }
+            )
+            commit_wait_ms = max(
+                200,
+                min(int(req.get("commitTimeoutMs") or int(SPAWN_COMMIT_TIMEOUT_SECS * 1000)), 15000),
+            )
+            pending.commit_event.wait(timeout=commit_wait_ms / 1000.0)
+            emit_aborted = False
+            with pending.lock:
+                if (
+                    not pending.committed
+                    or pending.cancelled.is_set()
+                    or pending.aborted_before_spawn
+                    or self._shutting_down.is_set()
+                ):
+                    if not pending.aborted_before_spawn:
+                        pending.aborted_before_spawn = True
+                        emit_aborted = True
+                    aborted_reason = (
+                        "spawn cancelled before host commit"
+                        if pending.cancelled.is_set()
+                        or pending.aborted_before_spawn
+                        or self._shutting_down.is_set()
+                        else "spawn aborted: host commit acknowledgment timed out"
+                    )
+                    should_abort_pre_spawn = True
+                else:
+                    pending.spawn_invoked = True
+                    pending.cancellable = _create_frida_cancellable()
+                    cancellable = pending.cancellable
+                    aborted_reason = ""
+                    should_abort_pre_spawn = False
+
+            if should_abort_pre_spawn:
+                if emit_aborted:
+                    self._emit(
+                        {
+                            "event": "spawn_aborted",
+                            "requestId": pending.request_id,
+                            "phase": "before_spawn",
+                        }
+                    )
+                raise WorkerError(aborted_reason)
+
+            self._emit(
+                {
+                    "event": "spawn_invoking",
+                    "requestId": pending.request_id,
+                    "device": str(device_key),
+                    "spawnToken": token_for_spawn,
+                }
+            )
+
             spawn_target: Any = [program, *argv] if argv else program
             kwargs: dict[str, Any] = {}
             if req.get("cwd"):
                 kwargs["cwd"] = req["cwd"]
-            if req.get("env"):
-                kwargs["env"] = req["env"]
+            spawn_env: dict[str, str] = {}
+            if isinstance(req.get("env"), dict):
+                for key, val in req["env"].items():
+                    spawn_env[str(key)] = str(val)
+            spawn_env[SPAWN_TOKEN_ENV_VAR] = token_for_spawn
+            kwargs["env"] = spawn_env
             self._hook_output(device, device_key)
             try:
-                pid = int(device.spawn(spawn_target, stdio="pipe", **kwargs))
+                if cancellable is not None:
+                    with cancellable:
+                        pid = int(device.spawn(spawn_target, stdio="pipe", **kwargs))
+                else:
+                    pid = int(device.spawn(spawn_target, stdio="pipe", **kwargs))
             except Exception as exc:
+                is_cancel_exc = (
+                    pending.cancelled.is_set()
+                    or self._shutting_down.is_set()
+                    or exc.__class__.__name__ == "OperationCancelledError"
+                )
+                if is_cancel_exc:
+                    self._reconcile_unreturned_spawn(pending, wait_secs=1.0)
+                    raise WorkerError(
+                        f"spawn cancelled in-flight for {program!r}: {exc}"
+                    ) from exc
+                with pending.lock:
+                    pending.aborted_before_spawn = True
+                self._emit(
+                    {
+                        "event": "spawn_aborted",
+                        "requestId": pending.request_id,
+                        "phase": "spawn_failed",
+                    }
+                )
                 raise WorkerError(f"spawn failed for {program!r}: {exc}") from exc
 
             pidfd = _try_open_pidfd(device_key, pid)
@@ -195,6 +339,7 @@ class Worker(WorkerBase):
                 "requestId": pending.request_id,
                 "device": str(device_key),
                 "pid": pid,
+                "spawnToken": token_for_spawn,
             }
             if identity is not None:
                 spawn_event["processIdentity"] = identity.to_dict()
@@ -206,7 +351,11 @@ class Worker(WorkerBase):
                     f"spawn cancelled after creating pid {pid}; suspended target cleaned up"
                 )
 
-            session = device.attach(pid)
+            if cancellable is not None:
+                with cancellable:
+                    session = device.attach(pid)
+            else:
+                session = device.attach(pid)
             with pending.lock:
                 pending.session = session
 
@@ -261,61 +410,201 @@ class Worker(WorkerBase):
                 )
             return self._session_info(record)
         except Exception as exc:
+            with pending.lock:
+                not_invoked = not pending.spawn_invoked and not pending.aborted_before_spawn
+                if not_invoked:
+                    pending.aborted_before_spawn = True
+            if not_invoked:
+                self._emit(
+                    {
+                        "event": "spawn_aborted",
+                        "requestId": pending.request_id,
+                        "phase": "before_spawn",
+                    }
+                )
             self._cleanup_pending_spawn(pending)
             if isinstance(exc, WorkerError):
                 raise
             raise WorkerError(f"spawn setup failed for {program!r}: {exc}") from exc
         finally:
             pending.done.set()
+            self._prune_cancelled_request(pending.request_id)
+            with self._state_lock:
+                self._prune_pending_spawns_locked()
+
+    def op_spawn_commit(self, req: dict[str, Any]) -> dict[str, Any]:
+        target_id = _normalize_request_id(req.get("targetId"))
+        if not target_id:
+            return {"committed": False, "targetId": ""}
+        with self._state_lock:
+            pending = self._pending_spawns.get(target_id)
+            is_cancelled = target_id in self._cancelled_requests or self._shutting_down.is_set()
+        if pending is None:
+            return {"committed": False, "targetId": target_id}
+        with pending.lock:
+            if (
+                is_cancelled
+                or pending.cancelled.is_set()
+                or pending.done.is_set()
+                or pending.aborted_before_spawn
+            ):
+                pending.commit_event.set()
+                return {"committed": False, "targetId": target_id}
+            pending.committed = True
+            pending.commit_event.set()
+        return {"committed": True, "targetId": target_id}
 
     def op_cancel(self, req: dict[str, Any]) -> dict[str, Any]:
-        target_id = str(req.get("targetId") or "").strip()
+        target_id = _normalize_request_id(req.get("targetId"))
         wait_ms = max(50, min(int(req.get("waitMs") or 2000), 15000))
         if not target_id:
-            return {"cancelled": False, "cleanedPids": [], "stillInFlight": False}
+            return {
+                "cancelled": False,
+                "cleanedPids": [],
+                "abortedBeforeSpawn": False,
+                "stillInFlight": False,
+            }
         with self._state_lock:
-            self._cancelled_requests.add(target_id)
             pending = self._pending_spawns.get(target_id)
+        self._record_cancelled_request(target_id)
         if pending is None:
             return {
                 "cancelled": True,
                 "targetId": target_id,
                 "cleanedPids": [],
+                "abortedBeforeSpawn": False,
                 "stillInFlight": False,
             }
 
         deadline = time.monotonic() + (wait_ms / 1000.0)
-        pending.cancelled.set()
-        cleaned_pid = self._cleanup_pending_spawn(
-            pending, wait_secs=max(0.0, deadline - time.monotonic())
-        )
-        if (
-            cleaned_pid is None
-            and not pending.done.is_set()
-            and not pending.cleanup_started
-            and not pending.promoted
-        ):
-            rem = max(0.0, deadline - time.monotonic())
-            if rem > 0.0:
-                pending.done.wait(timeout=rem)
+        emit_aborted = False
+        already_aborted = False
+        with pending.lock:
+            pending.cancelled.set()
+            pending.commit_event.set()
+            if not pending.spawn_invoked:
+                if not pending.aborted_before_spawn:
+                    pending.aborted_before_spawn = True
+                    emit_aborted = True
+                already_aborted = True
+        if emit_aborted:
+            self._emit(
+                {
+                    "event": "spawn_aborted",
+                    "requestId": pending.request_id,
+                    "phase": "before_spawn",
+                }
+            )
+        pending.cancel_frida()
+        reconcile_res: dict[str, Any] | None = None
+        if already_aborted:
+            cleaned_pid = None
+        else:
             cleaned_pid = self._cleanup_pending_spawn(
                 pending, wait_secs=max(0.0, deadline - time.monotonic())
             )
+            if (
+                cleaned_pid is None
+                and not pending.done.is_set()
+                and not pending.cleanup_started
+                and not pending.promoted
+            ):
+                rem = max(0.0, deadline - time.monotonic())
+                if rem > 0.0:
+                    with pending.lock:
+                        needs_reconcile_headroom = pending.spawn_invoked and pending.pid is None
+                    wait_slice = min(rem * 0.5, 1.0) if needs_reconcile_headroom else rem
+                    pending.done.wait(timeout=wait_slice)
+                cleaned_pid = self._cleanup_pending_spawn(
+                    pending, wait_secs=max(0.0, deadline - time.monotonic())
+                )
+                if cleaned_pid is None:
+                    with pending.lock:
+                        should_reconcile = (
+                            pending.spawn_invoked
+                            and pending.pid is None
+                            and not pending.cleaned
+                            and not pending.aborted_before_spawn
+                        )
+                    if should_reconcile:
+                        reconcile_rem = max(0.25, deadline - time.monotonic())
+                        reconcile_res = self._reconcile_unreturned_spawn(
+                            pending, wait_secs=reconcile_rem
+                        )
+            elif (
+                cleaned_pid is None
+                and pending.spawn_invoked
+                and pending.pid is None
+                and not pending.cleaned
+                and not pending.aborted_before_spawn
+            ):
+                reconcile_rem = max(0.25, deadline - time.monotonic())
+                reconcile_res = self._reconcile_unreturned_spawn(
+                    pending, wait_secs=reconcile_rem
+                )
 
         with pending.lock:
             final_cleaned = pending.cleaned_pid
             pending_pid = pending.pid
+            aborted_before_spawn = pending.aborted_before_spawn
+            reconcile_status = pending.reconcile_status or (
+                reconcile_res.get("status") if reconcile_res else None
+            )
+            reconcile_reason = pending.reconcile_reason or (
+                reconcile_res.get("reason") if reconcile_res else None
+            )
+            suspected_pids = list(pending.suspected_pids)
             still_in_flight = (
-                (not pending.done.is_set() and not pending.cleanup_started)
+                (
+                    not pending.done.is_set()
+                    and not pending.cleanup_started
+                    and not pending.cleaned
+                    and not pending.aborted_before_spawn
+                )
                 or (pending.cleanup_started and not pending.cleanup_done.is_set())
             )
+        if pending.is_finished():
+            self._prune_cancelled_request(target_id)
+            with self._state_lock:
+                self._prune_pending_spawns_locked()
         return {
             "cancelled": True,
             "targetId": target_id,
             "cleanedPids": [final_cleaned] if final_cleaned is not None else [],
             "pendingPid": pending_pid,
+            "abortedBeforeSpawn": aborted_before_spawn,
+            "reconcileStatus": reconcile_status,
+            "reconcileReason": reconcile_reason,
+            "suspectedPids": suspected_pids,
             "stillInFlight": still_in_flight,
         }
+
+    def op_reconcile_spawn(self, req: dict[str, Any]) -> dict[str, Any]:
+        device_key = str(req.get("device") or "local")
+        program = str(req.get("program") or "")
+        spawn_token = str(req.get("spawnToken") or "").strip()
+        if not program or not spawn_token:
+            raise WorkerError("reconcile_spawn requires program and spawnToken")
+        args = [str(item) for item in (req.get("args") or [])]
+        raw_pre = req.get("preSpawnPids") or []
+        pre_spawn_pids: set[int] = set()
+        if isinstance(raw_pre, list):
+            for entry in raw_pre[:HARD_MAX_PRE_SPAWN_PIDS]:
+                try:
+                    pre_spawn_pids.add(int(entry))
+                except (TypeError, ValueError):
+                    pass
+        pre_spawn_truncated = bool(req.get("preSpawnTruncated"))
+        orig_req_id = _normalize_request_id(req.get("requestId")) or None
+        return self._reconcile_unreturned_spawn_params(
+            device_key=device_key,
+            program=program,
+            args=args,
+            spawn_token=spawn_token,
+            pre_spawn_pids=pre_spawn_pids,
+            pre_spawn_truncated=pre_spawn_truncated,
+            request_id=orig_req_id,
+        )
 
     def op_cleanup_spawn(self, req: dict[str, Any]) -> dict[str, Any]:
         device_key = req.get("device") or "local"
@@ -605,7 +894,7 @@ class Worker(WorkerBase):
 
     def dispatch(self, request: dict[str, Any]) -> Any:
         op = request.get("op")
-        if op not in ("ping", "cancel", "shutdown"):
+        if op not in ("ping", "cancel", "spawn_commit", "shutdown"):
             self._verify_pinned_frida_version()
         handler = getattr(self, f"op_{op}", None) if isinstance(op, str) else None
         if handler is None:
@@ -633,14 +922,30 @@ class Worker(WorkerBase):
             if item is None:
                 return
             request_id, request = item
-            req_id_str = str(request_id) if request_id is not None else ""
+            req_id_str = _normalize_request_id(request_id)
+            is_cancelled = self._consume_cancelled_request(req_id_str) or self._shutting_down.is_set()
             with self._state_lock:
-                is_cancelled = req_id_str in self._cancelled_requests or self._shutting_down.is_set()
                 pending = self._pending_spawns.get(req_id_str) if req_id_str else None
             if is_cancelled:
                 if pending is not None:
+                    emit_aborted = False
+                    with pending.lock:
+                        if not pending.aborted_before_spawn:
+                            pending.aborted_before_spawn = True
+                            emit_aborted = True
                     pending.cancelled.set()
+                    pending.commit_event.set()
                     pending.done.set()
+                    if emit_aborted:
+                        self._emit(
+                            {
+                                "event": "spawn_aborted",
+                                "requestId": pending.request_id,
+                                "phase": "before_spawn",
+                            }
+                        )
+                    with self._state_lock:
+                        self._prune_pending_spawns_locked()
                 self._emit_error(request_id, "request cancelled before dispatch")
                 continue
             try:
@@ -678,7 +983,9 @@ class Worker(WorkerBase):
                 except (OSError, ValueError):
                     pass
 
-        work_queue: queue.Queue[tuple[Any, dict[str, Any]] | None] = queue.Queue()
+        work_queue: queue.Queue[tuple[Any, dict[str, Any]] | None] = queue.Queue(
+            maxsize=self._max_dispatch_queue
+        )
         worker_thread = threading.Thread(
             target=self._dispatch_worker_loop,
             args=(work_queue,),
@@ -717,6 +1024,13 @@ class Worker(WorkerBase):
                     except Exception as exc:
                         self._emit_error(request_id, str(exc))
                     continue
+                if op == "spawn_commit":
+                    try:
+                        res = self.op_spawn_commit(request)
+                        self._emit({"id": request_id, "ok": True, "result": res})
+                    except Exception as exc:
+                        self._emit_error(request_id, str(exc))
+                    continue
                 if op == "shutdown":
                     try:
                         res = self.op_shutdown(request)
@@ -724,15 +1038,74 @@ class Worker(WorkerBase):
                     except Exception as exc:
                         self._emit_error(request_id, str(exc))
                     break
-                if op == "spawn" and request_id is not None:
-                    self._register_pending_spawn(
-                        str(request_id),
-                        str(request.get("device") or "local"),
-                        str(request.get("program") or ""),
+                registered_spawn_id: str | None = None
+                if op == "spawn":
+                    norm_spawn_id = _normalize_request_id(request_id)
+                    if norm_spawn_id:
+                        try:
+                            raw_tok = request.get("spawnToken")
+                            tok = (
+                                str(raw_tok).strip()
+                                if isinstance(raw_tok, str) and 8 <= len(raw_tok.strip()) <= 128
+                                else None
+                            )
+                            self._register_pending_spawn(
+                                norm_spawn_id,
+                                str(request.get("device") or "local"),
+                                str(request.get("program") or ""),
+                                args=[str(item) for item in (request.get("args") or [])],
+                                spawn_token=tok,
+                            )
+                            registered_spawn_id = norm_spawn_id
+                        except WorkerError as exc:
+                            self._emit(
+                                {
+                                    "event": "spawn_aborted",
+                                    "requestId": norm_spawn_id,
+                                    "phase": "before_spawn",
+                                }
+                            )
+                            self._emit_error(request_id, str(exc))
+                            continue
+                try:
+                    work_queue.put_nowait((request_id, request))
+                except queue.Full:
+                    if registered_spawn_id is not None:
+                        self._remove_pending_spawn(registered_spawn_id)
+                        self._emit(
+                            {
+                                "event": "spawn_aborted",
+                                "requestId": registered_spawn_id,
+                                "phase": "before_spawn",
+                            }
+                        )
+                    self._emit_error(
+                        request_id,
+                        f"worker dispatch queue full (cap {self._max_dispatch_queue}); backpressure rejected request",
                     )
-                work_queue.put((request_id, request))
         finally:
-            work_queue.put(None)
+            self._shutting_down.set()
+            while True:
+                try:
+                    queued_item = work_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if queued_item is not None:
+                    q_req_id, _ = queued_item
+                    q_id_str = _normalize_request_id(q_req_id)
+                    if q_id_str:
+                        with self._state_lock:
+                            q_pending = self._pending_spawns.get(q_id_str)
+                        if q_pending is not None:
+                            with q_pending.lock:
+                                q_pending.aborted_before_spawn = True
+                            q_pending.cancelled.set()
+                            q_pending.commit_event.set()
+                            q_pending.done.set()
+            try:
+                work_queue.put_nowait(None)
+            except queue.Full:
+                pass
             self._finalize_cleanup()
 
 

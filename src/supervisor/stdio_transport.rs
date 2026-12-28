@@ -9,6 +9,7 @@
 
 mod confinement;
 mod connection;
+mod spawn_state;
 
 use std::{
     path::PathBuf,
@@ -34,9 +35,10 @@ use self::{
         materialize_private_worker_script, resolve_worker_python,
     },
     connection::{
-        BoxAsyncWrite, InFlightSpawnState, StreamConnectContext, SupervisedProcess,
-        WorkerConnection, connect_over_streams,
+        BoxAsyncWrite, StreamConnectContext, SupervisedProcess, WorkerConnection,
+        connect_over_streams,
     },
+    spawn_state::InFlightSpawnState,
 };
 use crate::{
     error::FridaError,
@@ -314,28 +316,77 @@ impl ConfinedStdioWorkerTransport {
         .await
     }
 
-    async fn recover_orphan_spawn(&self, orphan: &InFlightSpawnState, grace: Duration) -> bool {
+    async fn recover_orphan_spawn(&self, orphan: &mut InFlightSpawnState, grace: Duration) -> bool {
         let never = CancelSignal::never();
         let Ok(recovery_conn) = self.spawn_connection(grace, &never).await else {
             return false;
         };
-        let expected_identity = orphan
-            .process_identity
-            .as_ref()
-            .and_then(|ident| serde_json::to_value(ident).ok());
-        let cleaned = recovery_conn
-            .send_request(
-                "cleanup_spawn",
-                serde_json::json!({
-                    "device": orphan.device,
-                    "pid": orphan.pid,
-                    "expectedIdentity": expected_identity,
-                }),
-                grace,
-                &never,
-            )
-            .await
-            .is_ok();
+        let cleaned = if let Some(pid) = orphan.pid {
+            let expected_identity = orphan
+                .process_identity
+                .as_ref()
+                .and_then(|ident| serde_json::to_value(ident).ok());
+            recovery_conn
+                .send_request(
+                    "cleanup_spawn",
+                    serde_json::json!({
+                        "device": orphan.device,
+                        "pid": pid,
+                        "expectedIdentity": expected_identity,
+                    }),
+                    grace,
+                    &never,
+                )
+                .await
+                .is_ok()
+        } else if !orphan.spawn_token.is_empty() && !orphan.program.is_empty() {
+            match recovery_conn
+                .send_request(
+                    "reconcile_spawn",
+                    serde_json::json!({
+                        "device": orphan.device,
+                        "program": orphan.program,
+                        "args": orphan.args,
+                        "spawnToken": orphan.spawn_token,
+                        "preSpawnPids": orphan.pre_spawn_pids,
+                        "preSpawnTruncated": orphan.pre_spawn_truncated,
+                        "requestId": orphan.request_id,
+                    }),
+                    grace,
+                    &never,
+                )
+                .await
+            {
+                Ok(reply) => {
+                    let status = reply
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if let Some(suspected) = reply
+                        .get("suspectedPids")
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        for item in suspected.iter().take(32) {
+                            if let Some(pid) = item.as_u64().and_then(|val| u32::try_from(val).ok())
+                            {
+                                if !orphan.suspected_pids.contains(&pid) {
+                                    orphan.suspected_pids.push(pid);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(reason) = reply.get("reason").and_then(serde_json::Value::as_str) {
+                        if !reason.is_empty() {
+                            orphan.unconfirmed_reason = Some(reason.to_owned());
+                        }
+                    }
+                    status == "cleaned"
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
         recovery_conn.shutdown(Duration::from_secs(2)).await;
         cleaned
     }
@@ -437,15 +488,16 @@ impl FridaWorkerTransport for ConfinedStdioWorkerTransport {
             }
         }
 
-        // If `spawn` reported a suspended PID via `spawn_created` and neither `cancel` nor
-        // `shutdown` confirmed cleanup (e.g., worker crashed or wedged in C), run verified orphan
-        // recovery on a fresh worker before surfacing any uncleaned PID to the caller.
+        // If `spawn` was not confirmed aborted-before-spawn or cleaned (either a PID was reported
+        // via `spawn_created` or `device.spawn()` hung / worker crashed before returning a PID),
+        // run verified orphan recovery / token reconciliation on a fresh worker before surfacing
+        // any unconfirmed spawn state to the caller.
         if op == "spawn" {
-            if let Some(orphan) = conn.take_uncleaned_spawn(&req_id) {
+            if let Some(mut orphan) = conn.take_uncleaned_spawn(&req_id) {
                 let recovered = if conn.connected_only {
                     false
                 } else {
-                    self.recover_orphan_spawn(&orphan, cleanup_grace).await
+                    self.recover_orphan_spawn(&mut orphan, cleanup_grace).await
                 };
                 if !recovered {
                     result = annotate_uncleaned_spawn_error(result, &orphan);
@@ -483,10 +535,31 @@ fn annotate_uncleaned_spawn_error(
     result: Result<serde_json::Value, FridaError>,
     orphan: &InFlightSpawnState,
 ) -> Result<serde_json::Value, FridaError> {
-    let suffix = format!(
-        " (unconfirmed suspended spawn pid {} on device `{}`)",
-        orphan.pid, orphan.device
-    );
+    let suffix = if let Some(pid) = orphan.pid {
+        format!(
+            " (unconfirmed suspended spawn pid {pid} on device `{}`)",
+            orphan.device
+        )
+    } else {
+        let suspected = if orphan.suspected_pids.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = orphan
+                .suspected_pids
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            format!("; suspected pids: [{}]", list.join(", "))
+        };
+        let reason = orphan
+            .unconfirmed_reason
+            .as_deref()
+            .map_or_else(String::new, |msg| format!("; {msg}"));
+        format!(
+            " (unconfirmed unreturned spawn token {} for `{}` on device `{}`{suspected}{reason})",
+            orphan.spawn_token, orphan.program, orphan.device
+        )
+    };
     result.map_err(|err| match err {
         FridaError::TimedOut(msg) => FridaError::TimedOut(format!("{msg}{suffix}")),
         FridaError::Cancelled(msg) => FridaError::Cancelled(format!("{msg}{suffix}")),

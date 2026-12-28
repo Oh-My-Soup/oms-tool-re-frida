@@ -152,6 +152,103 @@ def _try_pidfd_sigkill(pidfd: int | None) -> bool:
         return False
 
 
+def _create_frida_cancellable() -> Any:
+    cls = getattr(frida, "Cancellable", None)
+    if cls is None:
+        return None
+    try:
+        return cls()
+    except Exception:
+        return None
+
+
+def _cancel_frida_cancellable(cancellable: Any) -> None:
+    if cancellable is None:
+        return
+    cancel_fn = getattr(cancellable, "cancel", None)
+    if callable(cancel_fn):
+        try:
+            cancel_fn()
+        except Exception:
+            pass
+
+
+def _read_linux_proc_has_spawn_token(pid: int, spawn_token: str) -> bool | None:
+    if sys.platform != "linux" or pid <= 0 or not spawn_token:
+        return None
+    needle = f"{SPAWN_TOKEN_ENV_VAR}={spawn_token}".encode("utf-8")
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as handle:
+            raw = handle.read(256 * 1024)
+    except OSError:
+        return None
+    for entry in raw.split(b"\x00"):
+        if entry == needle:
+            return True
+    return False
+
+
+def _proc_spawn_token_check(device_key: str, proc: Any, spawn_token: str) -> bool | None:
+    if not spawn_token:
+        return None
+    params = getattr(proc, "parameters", None)
+    if isinstance(params, dict):
+        for key in ("spawnToken", "spawn_token"):
+            if key in params:
+                val = params.get(key)
+                return isinstance(val, str) and val == spawn_token
+        for env_key in ("env", "envp"):
+            env_val = params.get(env_key)
+            if isinstance(env_val, dict):
+                return env_val.get(SPAWN_TOKEN_ENV_VAR) == spawn_token
+            if isinstance(env_val, (list, tuple)):
+                expected = f"{SPAWN_TOKEN_ENV_VAR}={spawn_token}"
+                return any(str(item) == expected for item in env_val)
+    if _normalize_device_key(device_key) == "local":
+        return _read_linux_proc_has_spawn_token(int(proc.pid), spawn_token)
+    return None
+
+
+def _proc_matches_program(proc: Any, program: str) -> bool:
+    if not program:
+        return False
+    base = os.path.basename(program)
+    name = str(getattr(proc, "name", "") or "")
+    params = getattr(proc, "parameters", None)
+    path = str(params.get("path") or "") if isinstance(params, dict) else ""
+    if name in (program, base):
+        return True
+    if path and (path == program or os.path.basename(path) == base):
+        return True
+    return False
+
+
+def _proc_matches_program_and_argv(proc: Any, program: str, expected_args: list[str]) -> bool:
+    if not _proc_matches_program(proc, program):
+        return False
+    params = getattr(proc, "parameters", None)
+    if not isinstance(params, dict):
+        return True
+    argv = params.get("argv")
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return True
+    base = os.path.basename(program)
+    first = str(argv[0])
+    if first not in (program, base) and os.path.basename(first) != base:
+        return False
+    rest = [str(item) for item in argv[1:]]
+    return rest == expected_args
+
+
+def _normalize_request_id(raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text or len(text.encode("utf-8")) > HARD_MAX_REQUEST_ID_BYTES:
+        return ""
+    return text
+
+
 class ProcessIdentity:
     def __init__(
         self,
@@ -217,18 +314,36 @@ class SessionRecord:
 
 
 class PendingSpawn:
-    """Cancellation-safe tracker for an in-flight `spawn` handshake across `device.spawn`,
-    `device.attach`, and eager agent installation."""
+    """Acknowledged, cancellation-safe tracker for an in-flight `spawn` handshake across
+    pre-spawn commit, cancellable `device.spawn`, `device.attach`, eager agent installation,
+    and unreturned-PID token reconciliation."""
 
-    def __init__(self, request_id: str, device_key: str, program: str) -> None:
+    def __init__(
+        self,
+        request_id: str,
+        device_key: str,
+        program: str,
+        args: list[str] | None = None,
+        spawn_token: str | None = None,
+    ) -> None:
         self.request_id = request_id
         self.device_key = device_key
         self.program = program
+        self.args: list[str] = list(args) if args else []
+        self.spawn_token: str = spawn_token or f"oms-spawn-{secrets.token_hex(16)}"
         self.lock = threading.Lock()
+        self.commit_event = threading.Event()
         self.cancelled = threading.Event()
         self.done = threading.Event()
         self.cleanup_done = threading.Event()
+        self.reconcile_done = threading.Event()
+        self.committed = False
+        self.spawn_invoked = False
+        self.aborted_before_spawn = False
+        self.cancellable: Any = None
         self.device: Any = None
+        self.pre_spawn_pids: set[int] = set()
+        self.pre_spawn_truncated = False
         self.pid: int | None = None
         self.identity: ProcessIdentity | None = None
         self.pidfd: int | None = None
@@ -238,25 +353,54 @@ class PendingSpawn:
         self.cleaned = False
         self.cleaned_pid: int | None = None
         self.promoted = False
+        self.reconcile_started = False
+        self.reconcile_status: str | None = None
+        self.reconcile_reason: str | None = None
+        self.suspected_pids: list[int] = []
+
+    def cancel_frida(self) -> None:
+        with self.lock:
+            cancellable = self.cancellable
+        _cancel_frida_cancellable(cancellable)
+
+    def is_finished(self) -> bool:
+        return self.done.is_set() and (not self.cleanup_started or self.cleanup_done.is_set())
 
 
 class WorkerBase:
     def __init__(self) -> None:
         self._stdout_lock = threading.Lock()
         self._state_lock = threading.RLock()
-        self._sessions: dict[str, SessionRecord] = {}
+        self._sessions: OrderedDict[str, SessionRecord] = OrderedDict()
         self._script_owner: dict[str, str] = {}
-        self._pending_spawns: dict[str, PendingSpawn] = {}
-        self._pending_spawn_order: deque[str] = deque()
-        self._cancelled_requests: set[str] = set()
+        self._pending_spawns: OrderedDict[str, PendingSpawn] = OrderedDict()
+        self._cancelled_requests: OrderedDict[str, bool] = OrderedDict()
         self._shutting_down = threading.Event()
         self._messages: deque[tuple[dict[str, Any], int]] = deque()
         self._buffered_bytes = 0
         self._dropped = 0
         self._seq = 0
         self._counter = 0
-        self._devices_by_id: dict[str, Any] = {}
+        self._devices_by_id: OrderedDict[str, Any] = OrderedDict()
         self._output_hooked: set[str] = set()
+        self._max_dispatch_queue = _env_int(
+            "OMS_FRIDA_MAX_DISPATCH_QUEUE",
+            HARD_MAX_DISPATCH_QUEUE,
+            1,
+            HARD_MAX_DISPATCH_QUEUE,
+        )
+        self._max_cancelled_requests = _env_int(
+            "OMS_FRIDA_MAX_CANCELLED_REQUESTS",
+            HARD_MAX_CANCELLED_REQUESTS,
+            1,
+            HARD_MAX_CANCELLED_REQUESTS,
+        )
+        self._max_pending_spawns = _env_int(
+            "OMS_FRIDA_MAX_PENDING_SPAWNS",
+            HARD_MAX_PENDING_SPAWNS,
+            1,
+            HARD_MAX_PENDING_SPAWNS,
+        )
         self._max_frame_bytes = _env_int(
             "OMS_FRIDA_MAX_FRAME_BYTES", HARD_MAX_FRAME_BYTES, 1024, HARD_MAX_FRAME_BYTES
         )
@@ -317,21 +461,87 @@ class WorkerBase:
                 return f"{prefix}-g{self._worker_generation}-{self._counter}"
             return f"{prefix}-p{os.getpid()}-{self._counter}"
 
-    def _register_pending_spawn(
-        self, request_id: str, device_key: str, program: str
-    ) -> PendingSpawn:
-        pending = PendingSpawn(request_id, device_key, program)
+    def _record_cancelled_request(self, target_id: str) -> None:
+        norm = _normalize_request_id(target_id)
+        if not norm:
+            return
         with self._state_lock:
+            if norm in self._cancelled_requests:
+                self._cancelled_requests.move_to_end(norm)
+            else:
+                self._cancelled_requests[norm] = True
+            while len(self._cancelled_requests) > self._max_cancelled_requests:
+                self._cancelled_requests.popitem(last=False)
+
+    def _consume_cancelled_request(self, request_id: str) -> bool:
+        norm = _normalize_request_id(request_id)
+        if not norm:
+            return False
+        with self._state_lock:
+            return bool(self._cancelled_requests.pop(norm, False))
+
+    def _prune_cancelled_request(self, request_id: str) -> None:
+        norm = _normalize_request_id(request_id)
+        if not norm:
+            return
+        with self._state_lock:
+            self._cancelled_requests.pop(norm, None)
+
+    def _prune_pending_spawns_locked(self, max_completed_keep: int = 8) -> None:
+        completed_ids = [
+            req_id
+            for req_id, entry in self._pending_spawns.items()
+            if entry.is_finished()
+        ]
+        excess = len(completed_ids) - max(0, max_completed_keep)
+        if excess > 0:
+            for req_id in completed_ids[:excess]:
+                self._pending_spawns.pop(req_id, None)
+
+    def _register_pending_spawn(
+        self,
+        request_id: str,
+        device_key: str,
+        program: str,
+        args: list[str] | None = None,
+        spawn_token: str | None = None,
+    ) -> PendingSpawn:
+        with self._state_lock:
+            existing = self._pending_spawns.get(request_id)
+            if existing is not None:
+                return existing
+            self._prune_pending_spawns_locked()
+            if len(self._pending_spawns) >= self._max_pending_spawns:
+                self._prune_pending_spawns_locked(max_completed_keep=0)
+            if len(self._pending_spawns) >= self._max_pending_spawns:
+                raise WorkerError(
+                    f"pending spawn tracker full (cap {self._max_pending_spawns}); retry after active spawns finish"
+                )
+            pending = PendingSpawn(
+                request_id,
+                device_key,
+                program,
+                args=args,
+                spawn_token=spawn_token,
+            )
+            if request_id in self._cancelled_requests:
+                pending.cancelled.set()
             self._pending_spawns[request_id] = pending
-            self._pending_spawn_order.append(request_id)
-            while len(self._pending_spawn_order) > 64:
-                oldest_id = self._pending_spawn_order[0]
-                oldest = self._pending_spawns.get(oldest_id)
-                if oldest is not None and not oldest.done.is_set():
-                    break
-                self._pending_spawn_order.popleft()
-                self._pending_spawns.pop(oldest_id, None)
-        return pending
+            return pending
+
+    def _remove_pending_spawn(self, request_id: str) -> None:
+        with self._state_lock:
+            self._pending_spawns.pop(request_id, None)
+
+    def _prune_detached_sessions_locked(self) -> None:
+        if len(self._sessions) <= HARD_MAX_RETAINED_SESSIONS:
+            return
+        detached_ids = [
+            sid for sid, record in self._sessions.items() if record.detached
+        ]
+        excess = len(self._sessions) - HARD_MAX_RETAINED_SESSIONS
+        for sid in detached_ids[:excess]:
+            self._sessions.pop(sid, None)
 
     def _emit_line(self, line: str) -> None:
         with self._stdout_lock:
@@ -446,6 +656,10 @@ class WorkerBase:
             raise WorkerError(f"could not open frida device '{key}': {exc}") from exc
         with self._state_lock:
             self._devices_by_id[key] = device
+            self._devices_by_id.move_to_end(key)
+            while len(self._devices_by_id) > HARD_MAX_CACHED_DEVICES:
+                evicted_key, _ = self._devices_by_id.popitem(last=False)
+                self._output_hooked.discard(evicted_key)
         return device
 
     def _enumerate_processes_full(
@@ -712,6 +926,8 @@ class WorkerBase:
     ) -> int | None:
         already_started = False
         with pending.lock:
+            if pending.cleaned:
+                return pending.cleaned_pid
             if pending.cleanup_started:
                 already_started = True
             elif pending.promoted:
@@ -778,18 +994,305 @@ class WorkerBase:
         finally:
             pending.cleanup_done.set()
 
+    def _capture_pre_spawn_pids(
+        self, device: Any, program: str
+    ) -> tuple[list[int], bool]:
+        matching: list[int] = []
+        truncated = False
+        try:
+            procs = self._enumerate_processes_full(device)
+        except Exception:
+            return ([], True)
+        for proc in procs:
+            if not _proc_matches_program(proc, program):
+                continue
+            if len(matching) >= HARD_MAX_PRE_SPAWN_PIDS:
+                truncated = True
+                break
+            matching.append(int(proc.pid))
+        return (matching, truncated)
+
+    def _verify_and_kill_token_matched_proc(
+        self,
+        device: Any,
+        device_key: str,
+        pid: int,
+        spawn_token: str,
+    ) -> bool:
+        pidfd = _try_open_pidfd(device_key, pid)
+        try:
+            if _pidfd_has_exited(pidfd):
+                return True
+            live_procs = self._enumerate_processes_full(device, pids=[pid])
+            if not live_procs:
+                if _normalize_device_key(device_key) == "local":
+                    token_ok = _read_linux_proc_has_spawn_token(pid, spawn_token)
+                    if token_ok is not True:
+                        return False
+                else:
+                    return True
+            else:
+                token_ok = _proc_spawn_token_check(device_key, live_procs[0], spawn_token)
+                if token_ok is not True:
+                    return False
+            if _pidfd_has_exited(pidfd):
+                return True
+            if _try_pidfd_sigkill(pidfd):
+                return True
+            device.kill(pid)
+            return True
+        except Exception:
+            return False
+        finally:
+            _close_pidfd(pidfd)
+
+    def _reconcile_unreturned_spawn_params(
+        self,
+        device_key: str,
+        program: str,
+        args: list[str],
+        spawn_token: str,
+        pre_spawn_pids: set[int],
+        pre_spawn_truncated: bool,
+        request_id: str | None = None,
+        device: Any = None,
+    ) -> dict[str, Any]:
+        target_device = device if device is not None else self._device(device_key)
+        procs = self._enumerate_processes_full(target_device)
+
+        token_matched_pids: list[int] = []
+        suspected_pids: list[int] = []
+        for proc in procs:
+            pid = int(proc.pid)
+            if pid in pre_spawn_pids:
+                continue
+            token_state = _proc_spawn_token_check(device_key, proc, spawn_token)
+            if token_state is True:
+                if pid not in token_matched_pids:
+                    token_matched_pids.append(pid)
+                continue
+            if (
+                not pre_spawn_truncated
+                and len(suspected_pids) < 32
+                and _proc_matches_program_and_argv(proc, program, args)
+            ):
+                suspected_pids.append(pid)
+
+        # Also check Frida pending-spawn queue if supported by the device.
+        enum_pending = getattr(target_device, "enumerate_pending_spawn", None)
+        if callable(enum_pending):
+            try:
+                for sp in enum_pending():
+                    sp_pid = int(getattr(sp, "pid", 0) or 0)
+                    if sp_pid <= 0 or sp_pid in pre_spawn_pids:
+                        continue
+                    sp_token = getattr(sp, "spawn_token", None) or getattr(sp, "spawnToken", None)
+                    if isinstance(sp_token, str) and sp_token == spawn_token:
+                        if sp_pid not in token_matched_pids:
+                            token_matched_pids.append(sp_pid)
+                    elif (
+                        not pre_spawn_truncated
+                        and sp_pid not in suspected_pids
+                        and len(suspected_pids) < 32
+                    ):
+                        ident = str(getattr(sp, "identifier", "") or "")
+                        if ident in (program, os.path.basename(program)):
+                            suspected_pids.append(sp_pid)
+            except Exception:
+                pass
+
+        if token_matched_pids:
+            cleaned_pids: list[int] = []
+            for pid in token_matched_pids:
+                if self._verify_and_kill_token_matched_proc(
+                    target_device, device_key, pid, spawn_token
+                ):
+                    cleaned_pids.append(pid)
+                    if request_id:
+                        self._emit(
+                            {
+                                "event": "spawn_cleaned",
+                                "requestId": request_id,
+                                "pid": pid,
+                                "verifiedBy": "spawn_token",
+                            }
+                        )
+            if cleaned_pids:
+                return {
+                    "status": "cleaned",
+                    "verifiedBy": "spawn_token",
+                    "cleanedPids": cleaned_pids,
+                    "suspectedPids": [],
+                }
+            return {
+                "status": "unconfirmed_kill_failed",
+                "cleanedPids": [],
+                "suspectedPids": token_matched_pids,
+                "reason": "token-matched suspended spawn could not be killed",
+            }
+
+        if pre_spawn_truncated:
+            return {
+                "status": "unconfirmed_truncated",
+                "cleanedPids": [],
+                "suspectedPids": [],
+                "reason": "pre-spawn process baseline exceeded cap; cannot safely identify unreturned spawn without verifiable spawn token",
+            }
+        if suspected_pids:
+            return {
+                "status": "unconfirmed_ambiguous",
+                "cleanedPids": [],
+                "suspectedPids": suspected_pids,
+                "reason": "matching new process(es) lack verifiable OMS_FRIDA_SPAWN_TOKEN; refusing unverified kill",
+            }
+        return {
+            "status": "unconfirmed_not_found",
+            "cleanedPids": [],
+            "suspectedPids": [],
+            "reason": "spawn was invoked without returning a PID and no token-verified process was observed",
+        }
+
+    def _reconcile_unreturned_spawn(
+        self, pending: PendingSpawn, wait_secs: float = 0.5
+    ) -> dict[str, Any]:
+        with pending.lock:
+            if pending.cleaned:
+                return {
+                    "status": "cleaned",
+                    "cleanedPids": (
+                        [pending.cleaned_pid] if pending.cleaned_pid is not None else []
+                    ),
+                    "suspectedPids": [],
+                }
+            if pending.aborted_before_spawn or not pending.spawn_invoked:
+                return {
+                    "status": "aborted_before_spawn",
+                    "cleanedPids": [],
+                    "suspectedPids": [],
+                }
+            if pending.pid is not None:
+                known_pid = pending.pid
+            else:
+                known_pid = None
+            already_started = pending.reconcile_started
+            if known_pid is None and not already_started:
+                pending.reconcile_started = True
+                device = pending.device
+                device_key = pending.device_key
+                program = pending.program
+                args = list(pending.args)
+                spawn_token = pending.spawn_token
+                pre_spawn_pids = set(pending.pre_spawn_pids)
+                pre_spawn_truncated = pending.pre_spawn_truncated
+                request_id = pending.request_id
+
+        if known_pid is not None:
+            cleaned = self._cleanup_pending_spawn(pending, wait_secs=wait_secs)
+            if cleaned is not None:
+                return {
+                    "status": "cleaned",
+                    "cleanedPids": [cleaned],
+                    "suspectedPids": [],
+                }
+            return {
+                "status": "unconfirmed_kill_failed",
+                "cleanedPids": [],
+                "suspectedPids": [known_pid],
+                "reason": f"failed verifying/killing suspended spawn pid {known_pid}",
+            }
+
+        if already_started:
+            if not pending.reconcile_done.is_set() and wait_secs > 0.0:
+                pending.reconcile_done.wait(timeout=wait_secs)
+            with pending.lock:
+                return {
+                    "status": pending.reconcile_status or "unconfirmed_wedged",
+                    "cleanedPids": (
+                        [pending.cleaned_pid] if pending.cleaned_pid is not None else []
+                    ),
+                    "suspectedPids": list(pending.suspected_pids),
+                    "reason": pending.reconcile_reason,
+                }
+
+        outcome: dict[str, Any] = {}
+
+        def _runner() -> None:
+            try:
+                outcome["result"] = self._reconcile_unreturned_spawn_params(
+                    device_key=device_key,
+                    program=program,
+                    args=args,
+                    spawn_token=spawn_token,
+                    pre_spawn_pids=pre_spawn_pids,
+                    pre_spawn_truncated=pre_spawn_truncated,
+                    request_id=request_id,
+                    device=device,
+                )
+            except Exception as exc:
+                outcome["result"] = {
+                    "status": "unconfirmed_error",
+                    "cleanedPids": [],
+                    "suspectedPids": [],
+                    "reason": _truncate_utf8(str(exc), 512),
+                }
+
+        worker = threading.Thread(
+            target=_runner, name="oms-frida-spawn-reconcile", daemon=True
+        )
+        worker.start()
+        worker.join(timeout=max(0.25, wait_secs))
+        if "result" not in outcome:
+            res: dict[str, Any] = {
+                "status": "unconfirmed_wedged",
+                "cleanedPids": [],
+                "suspectedPids": [],
+                "reason": "device connection wedged during in-worker spawn reconciliation",
+            }
+        else:
+            res = outcome["result"]
+
+        with pending.lock:
+            pending.reconcile_status = str(res.get("status") or "unconfirmed_error")
+            pending.reconcile_reason = res.get("reason")
+            pending.suspected_pids = list(res.get("suspectedPids") or [])
+            cleaned_list = list(res.get("cleanedPids") or [])
+            if pending.reconcile_status == "cleaned" and cleaned_list:
+                pending.cleaned = True
+                pending.cleaned_pid = int(cleaned_list[0])
+        pending.reconcile_done.set()
+        return res
+
     def _cleanup_all_pending_spawns(self, wait_secs: float = 0.0) -> list[int]:
         with self._state_lock:
             spawns = list(self._pending_spawns.values())
         deadline = time.monotonic() + max(0.0, wait_secs)
         cleaned: list[int] = []
         for pending in spawns:
-            pending.cancelled.set()
+            emit_aborted = False
+            with pending.lock:
+                pending.cancelled.set()
+                pending.commit_event.set()
+                if not pending.spawn_invoked and not pending.aborted_before_spawn:
+                    pending.aborted_before_spawn = True
+                    emit_aborted = True
+            if emit_aborted:
+                self._emit(
+                    {
+                        "event": "spawn_aborted",
+                        "requestId": pending.request_id,
+                        "phase": "before_spawn",
+                    }
+                )
+            pending.cancel_frida()
             pid = self._cleanup_pending_spawn(pending, wait_secs=0.0)
             if pid is not None and pid not in cleaned:
                 cleaned.append(pid)
         if wait_secs > 0.0:
             for pending in spawns:
+                with pending.lock:
+                    already_aborted = pending.aborted_before_spawn
+                if already_aborted:
+                    continue
                 if pending.cleanup_started and not pending.cleanup_done.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
@@ -799,10 +1302,22 @@ class WorkerBase:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
                         break
-                    pending.done.wait(timeout=remaining)
-                    self._cleanup_pending_spawn(
-                        pending, wait_secs=max(0.0, deadline - time.monotonic())
+                    wait_slice = (
+                        min(remaining * 0.5, 1.0)
+                        if pending.spawn_invoked and pending.pid is None
+                        else remaining
                     )
+                    pending.done.wait(timeout=wait_slice)
+                    if pending.pid is not None:
+                        self._cleanup_pending_spawn(
+                            pending, wait_secs=max(0.0, deadline - time.monotonic())
+                        )
+                    elif pending.spawn_invoked and not pending.cleaned:
+                        reconcile_rem = max(0.25, deadline - time.monotonic())
+                        self._reconcile_unreturned_spawn(pending, wait_secs=reconcile_rem)
+                elif pending.spawn_invoked and pending.pid is None and not pending.cleaned:
+                    reconcile_rem = max(0.25, deadline - time.monotonic())
+                    self._reconcile_unreturned_spawn(pending, wait_secs=reconcile_rem)
                 with pending.lock:
                     done_pid = pending.cleaned_pid
                 if done_pid is not None and done_pid not in cleaned:
@@ -870,6 +1385,7 @@ class WorkerBase:
         session.on("detached", on_detached)
         with self._state_lock:
             self._sessions[sid] = record
+            self._prune_detached_sessions_locked()
         return record
 
     def _install_agent(self, record: SessionRecord) -> Any:
@@ -956,6 +1472,7 @@ class WorkerBase:
             record.agent = None
             old_pidfd = record.pidfd
             record.pidfd = None
+            self._prune_detached_sessions_locked()
         _close_pidfd(old_pidfd)
         return kill_succeeded
 
