@@ -173,424 +173,565 @@ def _validate_call_args(args: Any) -> list[Any]:
 
 
 def _wrap_user_rpc_script(source: str, max_result_bytes: int) -> str:
-    """Wrap a user script so every sync/async rpc.exports return value is validated
-    against pre-allocation byte, depth, node, and cycle caps INSIDE the target JS runtime
-    BEFORE Frida IPC serialization or Python/JSON allocation."""
+    """Install a trap-free RPC result surface before executing untrusted script source."""
     cap = max(256, min(int(max_result_bytes), HARD_MAX_RPC_RESULT_BYTES))
     prelude = (
-        ";(function(__omsGlobal) {\n"
-        f"  const __OMS_MAX_RPC_BYTES = {cap};\n"
-        f"  const __OMS_MAX_DEPTH = {HARD_MAX_RESULT_DEPTH};\n"
-        f"  const __OMS_MAX_NODES = {HARD_MAX_RESULT_NODES};\n"
-        "  const __omsObjectKeys = Object.keys;\n"
-        "  const __omsObjectCreate = Object.create;\n"
-        "  const __omsObjectProto = Object.prototype;\n"
-        "  const __omsObjectAssign = Object.assign;\n"
-        "  const __omsHasOwn = Object.prototype.hasOwnProperty;\n"
-        "  const __omsGetOwnPropDesc = Object.getOwnPropertyDescriptor;\n"
-        "  const __omsGetProtoOf = Object.getPrototypeOf;\n"
-        "  const __omsDefineProperty = Object.defineProperty;\n"
-        "  const __omsReflectDefineProperty = Reflect.defineProperty;\n"
-        "  const __omsReflectApply = Reflect.apply;\n"
-        "  const __omsArrayIsArray = Array.isArray;\n"
-        "  const __omsArrayProto = Array.prototype;\n"
-        "  const __omsArrayBuffer = ArrayBuffer;\n"
-        "  const __omsArrayBufferProto = ArrayBuffer.prototype;\n"
-        "  const __omsArrayBufferIsView = ArrayBuffer.isView;\n"
-        "  const __omsArrayBufferByteLength = __omsGetOwnPropDesc(__omsArrayBufferProto, 'byteLength').get;\n"
-        "  const __omsUint8Array = Uint8Array;\n"
-        "  const __omsTypedArrayProto = __omsGetProtoOf(Uint8Array.prototype);\n"
-        "  const __omsTypedArrayBuffer = __omsGetOwnPropDesc(__omsTypedArrayProto, 'buffer').get;\n"
-        "  const __omsTypedArrayByteOffset = __omsGetOwnPropDesc(__omsTypedArrayProto, 'byteOffset').get;\n"
-        "  const __omsTypedArrayByteLength = __omsGetOwnPropDesc(__omsTypedArrayProto, 'byteLength').get;\n"
-        "  const __omsTypedArraySet = __omsTypedArrayProto.set;\n"
-        "  const __omsDataViewProto = DataView.prototype;\n"
-        "  const __omsDataViewBuffer = __omsGetOwnPropDesc(__omsDataViewProto, 'buffer').get;\n"
-        "  const __omsDataViewByteOffset = __omsGetOwnPropDesc(__omsDataViewProto, 'byteOffset').get;\n"
-        "  const __omsDataViewByteLength = __omsGetOwnPropDesc(__omsDataViewProto, 'byteLength').get;\n"
-        "  const __omsDate = Date;\n"
-        "  const __omsDateToISOString = Date.prototype.toISOString;\n"
-        "  const __omsError = Error;\n"
-        "  const __omsMap = Map;\n"
-        "  const __omsSet = Set;\n"
-        "  const __omsSetHas = Set.prototype.has;\n"
-        "  const __omsSetAdd = Set.prototype.add;\n"
-        "  const __omsSetDelete = Set.prototype.delete;\n"
-        "  const __omsWeakSetHas = WeakSet.prototype.has;\n"
-        "  const __omsWeakSetAdd = WeakSet.prototype.add;\n"
-        "  const __omsPromise = Promise;\n"
-        "  const __omsNumberIsFinite = Number.isFinite;\n"
-        "  const __omsString = String;\n"
-        "  const __omsStringCharCodeAt = String.prototype.charCodeAt;\n"
-        "  const __omsStringSlice = String.prototype.slice;\n"
-        "  const __omsMathMax = Math.max;\n"
-        "  const __omsNativePointer = typeof NativePointer === 'function' ? NativePointer : null;\n"
-        "  const __omsNativePointerToString = __omsNativePointer && __omsNativePointer.prototype ? __omsNativePointer.prototype.toString : null;\n"
-        "  const __omsProxy = typeof Proxy === 'function' ? Proxy : null;\n"
-        "  const __omsWrappedFns = new WeakSet();\n"
-        "  function __omsUtf8Bounded(text, budget) {\n"
-        "    if (text.length > budget) return budget + 1;\n"
-        "    let bytes = 0;\n"
-        "    for (let idx = 0; idx < text.length; idx++) {\n"
-        "      const code = __omsStringCharCodeAt.call(text, idx);\n"
-        "      if (code < 0x20) bytes += 6;\n"
-        "      else if (code === 0x22 || code === 0x5c) bytes += 2;\n"
-        "      else if (code <= 0x7f) bytes += 1;\n"
-        "      else if (code <= 0x7ff) bytes += 2;\n"
-        "      else if (code >= 0xd800 && code <= 0xdbff && idx + 1 < text.length) {\n"
-        "        const next = __omsStringCharCodeAt.call(text, idx + 1);\n"
-        "        if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; idx++; }\n"
-        "        else bytes += 6;\n"
-        "      } else if (code >= 0xd800 && code <= 0xdfff) bytes += 6;\n"
-        "      else bytes += 3;\n"
-        "      if (bytes > budget) return budget + 1;\n"
-        "    }\n"
-        "    return bytes;\n"
-        "  }\n"
-        "  function __omsHasProto(val, targetProto) {\n"
-        "    let cursor = __omsGetProtoOf(val);\n"
-        "    let hops = 0;\n"
-        "    while (cursor !== null && cursor !== undefined) {\n"
-        "      if (cursor === targetProto) return true;\n"
-        "      if (++hops >= 32) return false;\n"
-        "      cursor = __omsGetProtoOf(cursor);\n"
-        "    }\n"
-        "    return false;\n"
-        "  }\n"
-        "  function __omsCopyArrayBufferBytes(buf, byteOffset, byteLen) {\n"
-        "    const copy = new __omsArrayBuffer(byteLen);\n"
-        "    if (byteLen > 0) {\n"
-        "      const dst = new __omsUint8Array(copy);\n"
-        "      __omsTypedArraySet.call(dst, new __omsUint8Array(buf, byteOffset, byteLen));\n"
-        "    }\n"
-        "    return copy;\n"
-        "  }\n"
-        "  const __omsArrayElemDesc = __omsObjectCreate(null);\n"
-        "  __omsArrayElemDesc.value = undefined;\n"
-        "  __omsArrayElemDesc.enumerable = true;\n"
-        "  __omsArrayElemDesc.writable = true;\n"
-        "  __omsArrayElemDesc.configurable = true;\n"
-        "  function __omsDefineConstProp(target, key, value) {\n"
-        "    const desc = __omsObjectCreate(null);\n"
-        "    desc.value = value;\n"
-        "    desc.writable = false;\n"
-        "    desc.enumerable = false;\n"
-        "    desc.configurable = false;\n"
-        "    __omsDefineProperty(target, key, desc);\n"
-        "  }\n"
-        "  function __omsHardenPromise(promise) {\n"
-        "    __omsDefineConstProp(promise, 'constructor', __omsPromise);\n"
-        "    function safeThen(onFulfilled, onRejected) {\n"
-        "      return __omsHardenPromise(new __omsPromise((resolve, reject) => {\n"
-        "        (async () => {\n"
-        "          let fulfilled = false;\n"
-        "          let value;\n"
-        "          let reason;\n"
-        "          try { value = await promise; fulfilled = true; } catch (err) { reason = err; }\n"
-        "          if (fulfilled) {\n"
-        "            if (typeof onFulfilled === 'function') {\n"
-        "              try { resolve(onFulfilled(value)); } catch (handlerErr) { reject(handlerErr); }\n"
-        "            } else { resolve(value); }\n"
-        "          } else if (typeof onRejected === 'function') {\n"
-        "            try { resolve(onRejected(reason)); } catch (handlerErr) { reject(handlerErr); }\n"
-        "          } else { reject(reason); }\n"
-        "        })();\n"
-        "      }));\n"
-        "    }\n"
-        "    __omsDefineConstProp(promise, 'then', safeThen);\n"
-        "    __omsDefineConstProp(promise, 'catch', function safeCatch(onRejected) { return safeThen(undefined, onRejected); });\n"
-        "    return promise;\n"
-        "  }\n"
-        "  function __omsBoundThenable(thenable, maxBytes) {\n"
-        "    return __omsHardenPromise(new __omsPromise((resolve, reject) => {\n"
-        "      (async () => {\n"
-        "        try {\n"
-        "          const resolved = await thenable;\n"
-        "          const validated = __omsBoundResult(resolved, maxBytes);\n"
-        "          if (__omsIsSafeThenable(validated)) {\n"
-        "            throw new __omsError('rpc result resolved to a thenable object');\n"
-        "          }\n"
-        "          resolve(validated);\n"
-        "        } catch (err) {\n"
-        "          reject(err);\n"
-        "        }\n"
-        "      })();\n"
-        "    }));\n"
-        "  }\n"
-        "  function __omsLookupPropDesc(obj, key) {\n"
-        "    let cursor = obj;\n"
-        "    let hops = 0;\n"
-        "    while (cursor !== null && cursor !== undefined) {\n"
-        "      if (hops >= 32) throw new __omsError('rpc result prototype chain depth exceeded cap 32');\n"
-        "      const desc = __omsGetOwnPropDesc(cursor, key);\n"
-        "      if (desc !== undefined) return desc;\n"
-        "      cursor = __omsGetProtoOf(cursor);\n"
-        "      hops++;\n"
-        "    }\n"
-        "    return undefined;\n"
-        "  }\n"
-        "  function __omsHasToJson(obj) {\n"
-        "    const desc = __omsLookupPropDesc(obj, 'toJSON');\n"
-        "    return desc !== undefined && ('get' in desc || 'set' in desc || typeof desc.value === 'function');\n"
-        "  }\n"
-        "  function __omsIsSafeThenable(val) {\n"
-        "    if (val === null || (typeof val !== 'object' && typeof val !== 'function')) return false;\n"
-        "    const desc = __omsLookupPropDesc(val, 'then');\n"
-        "    if (desc === undefined) return false;\n"
-        "    if ('get' in desc || 'set' in desc) {\n"
-        "      throw new __omsError('rpc result with accessor then property is rejected to prevent lazy unbounded allocation');\n"
-        "    }\n"
-        "    return typeof desc.value === 'function';\n"
-        "  }\n"
-        "  function __omsBoundResult(value, maxBytes) {\n"
-        "    const state = { remaining: maxBytes, nodes: 0, ancestors: new __omsSet() };\n"
-        "    const standardProtos = __omsGetProtoOf(__omsArrayProto) === __omsObjectProto && __omsGetProtoOf(__omsObjectProto) === null;\n"
-        "    let arrayProtoHasToJson = -1;\n"
-        "    let objectProtoHasToJson = -1;\n"
-        "    let producedArray = false;\n"
-        "    let producedArrayBuffer = false;\n"
-        "    function consume(cost) {\n"
-        "      state.remaining -= cost;\n"
-        "      if (state.remaining < 0) throw new __omsError('rpc result exceeded ' + maxBytes + ' byte cap');\n"
-        "    }\n"
-        "    function visit(item, depth) {\n"
-        "      if (depth > __OMS_MAX_DEPTH) throw new __omsError('rpc result nesting depth exceeded cap ' + __OMS_MAX_DEPTH);\n"
-        "      state.nodes++;\n"
-        "      if (state.nodes > __OMS_MAX_NODES) throw new __omsError('rpc result node count exceeded cap ' + __OMS_MAX_NODES);\n"
-        "      if (item === undefined || item === null) { consume(4); return null; }\n"
-        "      const kind = typeof item;\n"
-        "      if (kind === 'boolean') { consume(item ? 4 : 5); return item; }\n"
-        "      if (kind === 'number') { consume(__omsNumberIsFinite(item) ? __omsString(item).length : 4); return item; }\n"
-        "      if (kind === 'bigint') { throw new __omsError('rpc result bigint is not JSON serializable'); }\n"
-        "      if (kind === 'string') {\n"
-        "        const len = __omsUtf8Bounded(item, __omsMathMax(0, state.remaining - 2));\n"
-        "        consume(len + 2); return item;\n"
-        "      }\n"
-        "      if (kind === 'symbol' || kind === 'function') { consume(4); return null; }\n"
-        "      const proto = __omsGetProtoOf(item);\n"
-        "      const isStdArrayProto = standardProtos && proto === __omsArrayProto;\n"
-        "      const isStdObjectProto = standardProtos && proto === __omsObjectProto;\n"
-        "      if (!isStdArrayProto && !isStdObjectProto) {\n"
-        "        if (item instanceof __omsDate) {\n"
-        "          const iso = __omsDateToISOString.call(item);\n"
-        "          consume(iso.length + 2); return iso;\n"
-        "        }\n"
-        "        if (__omsNativePointer !== null && item instanceof __omsNativePointer) {\n"
-        "          const ptrText = __omsNativePointerToString ? __omsNativePointerToString.call(item) : __omsString(item);\n"
-        "          consume(ptrText.length + 2); return ptrText;\n"
-        "        }\n"
-        "      }\n"
-        "      if (isStdArrayProto) {\n"
-        "        const ownToJson = __omsGetOwnPropDesc(item, 'toJSON');\n"
-        "        if (ownToJson !== undefined ? ('get' in ownToJson || 'set' in ownToJson || typeof ownToJson.value === 'function') : (arrayProtoHasToJson === -1 ? (arrayProtoHasToJson = __omsHasToJson(__omsArrayProto) ? 1 : 0) : arrayProtoHasToJson) === 1) {\n"
-        "          throw new __omsError('rpc result with custom toJSON is rejected to prevent unbounded serialization');\n"
-        "        }\n"
-        "      } else if (isStdObjectProto) {\n"
-        "        const ownToJson = __omsGetOwnPropDesc(item, 'toJSON');\n"
-        "        if (ownToJson !== undefined ? ('get' in ownToJson || 'set' in ownToJson || typeof ownToJson.value === 'function') : (objectProtoHasToJson === -1 ? (objectProtoHasToJson = __omsHasToJson(__omsObjectProto) ? 1 : 0) : objectProtoHasToJson) === 1) {\n"
-        "          throw new __omsError('rpc result with custom toJSON is rejected to prevent unbounded serialization');\n"
-        "        }\n"
-        "      } else if (__omsHasToJson(item)) {\n"
-        "        throw new __omsError('rpc result with custom toJSON is rejected to prevent unbounded serialization');\n"
-        "      }\n"
-        "      if (__omsSetHas.call(state.ancestors, item)) throw new __omsError('rpc result contains circular reference');\n"
-        "      if (__omsArrayIsArray(item)) {\n"
-        "        const arrLen = item.length;\n"
-        "        if (typeof arrLen !== 'number' || arrLen < 0 || arrLen > __OMS_MAX_NODES || arrLen > state.remaining) throw new __omsError('rpc result exceeded ' + maxBytes + ' byte cap');\n"
-        "        __omsSetAdd.call(state.ancestors, item);\n"
-        "        try {\n"
-        "          consume(2);\n"
-        "          producedArray = true;\n"
-        "          const out = [];\n"
-        "          for (let idx = 0; idx < arrLen; idx++) {\n"
-        "            if (idx > 0) consume(1);\n"
-        "            const elemDesc = __omsGetOwnPropDesc(item, idx);\n"
-        "            if (elemDesc !== undefined && ('get' in elemDesc || 'set' in elemDesc)) {\n"
-        "              throw new __omsError('rpc result with accessor property is rejected to prevent lazy unbounded allocation');\n"
-        "            }\n"
-        "            const elemVal = elemDesc !== undefined ? elemDesc.value : undefined;\n"
-        "            const visited = visit(elemVal, depth + 1);\n"
-        "            __omsArrayElemDesc.value = visited;\n"
-        "            __omsDefineProperty(out, idx, __omsArrayElemDesc);\n"
-        "            __omsArrayElemDesc.value = undefined;\n"
-        "          }\n"
-        "          return out;\n"
-        "        } finally { __omsArrayElemDesc.value = undefined; __omsSetDelete.call(state.ancestors, item); }\n"
-        "      }\n"
-        "      if (__omsHasProto(item, __omsArrayBufferProto)) {\n"
-        "        if (depth > 0) throw new __omsError('rpc result nested ArrayBuffer is rejected to prevent unbounded JSON expansion');\n"
-        "        const byteLen = __omsArrayBufferByteLength.call(item);\n"
-        "        const cost = byteLen * 5 + 4;\n"
-        "        if (cost > state.remaining) throw new __omsError('rpc result exceeded ' + maxBytes + ' byte cap');\n"
-        "        consume(cost); producedArrayBuffer = true; return __omsCopyArrayBufferBytes(item, 0, byteLen);\n"
-        "      }\n"
-        "      if (__omsArrayBufferIsView(item)) {\n"
-        "        if (depth > 0) throw new __omsError('rpc result nested TypedArray/DataView is rejected to prevent unbounded JSON expansion');\n"
-        "        const isDv = __omsHasProto(item, __omsDataViewProto);\n"
-        "        const byteLen = isDv ? __omsDataViewByteLength.call(item) : __omsTypedArrayByteLength.call(item);\n"
-        "        const byteOffset = isDv ? __omsDataViewByteOffset.call(item) : __omsTypedArrayByteOffset.call(item);\n"
-        "        const buf = isDv ? __omsDataViewBuffer.call(item) : __omsTypedArrayBuffer.call(item);\n"
-        "        const cost = byteLen * 5 + 4;\n"
-        "        if (cost > state.remaining) throw new __omsError('rpc result exceeded ' + maxBytes + ' byte cap');\n"
-        "        consume(cost); producedArrayBuffer = true; return __omsCopyArrayBufferBytes(buf, byteOffset, byteLen);\n"
-        "      }\n"
-        "      if (item instanceof __omsError) {\n"
-        "        const nameDesc = __omsLookupPropDesc(item, 'name');\n"
-        "        if (nameDesc !== undefined && ('get' in nameDesc || 'set' in nameDesc)) {\n"
-        "          throw new __omsError('rpc result with accessor property is rejected to prevent lazy unbounded allocation');\n"
-        "        }\n"
-        "        const msgDesc = __omsLookupPropDesc(item, 'message');\n"
-        "        if (msgDesc !== undefined && ('get' in msgDesc || 'set' in msgDesc)) {\n"
-        "          throw new __omsError('rpc result with accessor property is rejected to prevent lazy unbounded allocation');\n"
-        "        }\n"
-        "        const rawName = nameDesc !== undefined ? nameDesc.value : 'Error';\n"
-        "        const rawMsg = msgDesc !== undefined ? msgDesc.value : 'Error';\n"
-        "        const errName = typeof rawName === 'string' ? __omsStringSlice.call(rawName, 0, 128) : 'Error';\n"
-        "        const msg = typeof rawMsg === 'string' ? rawMsg : 'Error';\n"
-        "        const nameBytes = __omsUtf8Bounded(errName, __omsMathMax(0, state.remaining - 24));\n"
-        "        consume(nameBytes + 12);\n"
-        "        const msgBytes = __omsUtf8Bounded(msg, __omsMathMax(0, state.remaining - 12));\n"
-        "        consume(msgBytes + 12);\n"
-        "        const errOut = __omsObjectCreate(null);\n"
-        "        errOut.name = errName;\n"
-        "        errOut.message = msg;\n"
-        "        return errOut;\n"
-        "      }\n"
-        "      if (item instanceof __omsMap || item instanceof __omsSet) {\n"
-        "        throw new __omsError('rpc result Map/Set must be converted to a bounded plain array or object');\n"
-        "      }\n"
-        "      const keys = __omsObjectKeys(item);\n"
-        "      if (keys.length > __OMS_MAX_NODES || keys.length * 4 > state.remaining) throw new __omsError('rpc result exceeded ' + maxBytes + ' byte cap');\n"
-        "      __omsSetAdd.call(state.ancestors, item);\n"
-        "      try {\n"
-        "        consume(2);\n"
-        "        const out = __omsObjectCreate(null);\n"
-        "        for (let idx = 0; idx < keys.length; idx++) {\n"
-        "          if (idx > 0) consume(1);\n"
-        "          const key = keys[idx];\n"
-        "          const keyBytes = __omsUtf8Bounded(key, __omsMathMax(0, state.remaining - 3));\n"
-        "          consume(keyBytes + 3);\n"
-        "          const propDesc = __omsGetOwnPropDesc(item, key);\n"
-        "          if (propDesc !== undefined && ('get' in propDesc || 'set' in propDesc)) {\n"
-        "            throw new __omsError('rpc result with accessor property is rejected to prevent lazy unbounded allocation');\n"
-        "          }\n"
-        "          const propVal = propDesc !== undefined ? propDesc.value : undefined;\n"
-        "          if (typeof propVal === 'undefined' || typeof propVal === 'function' || typeof propVal === 'symbol') continue;\n"
-        "          out[key] = visit(propVal, depth + 1);\n"
-        "        }\n"
-        "        return out;\n"
-        "      } finally { __omsSetDelete.call(state.ancestors, item); }\n"
-        "    }\n"
-        "    const validated = visit(value, 0);\n"
-        "    if (producedArray) {\n"
-        "      if (__omsHasToJson(__omsArrayProto)) {\n"
-        "        throw new __omsError('rpc result with custom toJSON is rejected to prevent unbounded serialization');\n"
-        "      }\n"
-        "      if (__omsIsSafeThenable(__omsArrayProto)) {\n"
-        "        throw new __omsError('rpc result with callable then property is rejected to prevent lazy unbounded allocation');\n"
-        "      }\n"
-        "    }\n"
-        "    if (producedArrayBuffer) {\n"
-        "      if (__omsHasToJson(__omsArrayBufferProto)) {\n"
-        "        throw new __omsError('rpc result with custom toJSON is rejected to prevent unbounded serialization');\n"
-        "      }\n"
-        "      if (__omsIsSafeThenable(__omsArrayBufferProto)) {\n"
-        "        throw new __omsError('rpc result with callable then property is rejected to prevent lazy unbounded allocation');\n"
-        "      }\n"
-        "    }\n"
-        "    return validated;\n"
-        "  }\n"
-        "  function __omsWrapFn(fn) {\n"
-        "    if (__omsWeakSetHas.call(__omsWrappedFns, fn)) return fn;\n"
-        "    const wrapped = function __omsBoundedRpc(...args) {\n"
-        "      const out = __omsReflectApply(fn, this, args);\n"
-        "      if (__omsIsSafeThenable(out)) {\n"
-        "        return __omsBoundThenable(out, __OMS_MAX_RPC_BYTES);\n"
-        "      }\n"
-        "      return __omsBoundResult(out, __OMS_MAX_RPC_BYTES);\n"
-        "    };\n"
-        "    __omsWeakSetAdd.call(__omsWrappedFns, wrapped);\n"
-        "    return wrapped;\n"
-        "  }\n"
-        "  function __omsWrapExports(target) {\n"
-        "    if (!target || typeof target !== 'object') return target;\n"
-        "    const copy = __omsObjectCreate(null);\n"
-        "    const keys = __omsObjectKeys(target);\n"
-        "    for (let idx = 0; idx < keys.length; idx++) {\n"
-        "      const key = keys[idx];\n"
-        "      if (key === 'hasOwnProperty') continue;\n"
-        "      const desc = __omsGetOwnPropDesc(target, key);\n"
-        "      if (desc !== undefined && ('get' in desc || 'set' in desc)) {\n"
-        "        throw new __omsError('accessor properties on rpc.exports are forbidden');\n"
-        "      }\n"
-        "      const val = desc !== undefined ? desc.value : target[key];\n"
-        "      copy[key] = typeof val === 'function' ? __omsWrapFn(val) : val;\n"
-        "    }\n"
-        "    if (__omsProxy !== null) {\n"
-        "      return new __omsProxy(copy, {\n"
-        "        get(obj, prop) {\n"
-        "          if (prop === 'hasOwnProperty') {\n"
-        "            return function(key) { return __omsHasOwn.call(obj, key); };\n"
-        "          }\n"
-        "          if (!__omsHasOwn.call(obj, prop)) return undefined;\n"
-        "          return obj[prop];\n"
-        "        },\n"
-        "        set(obj, prop, val) {\n"
-        "          if (prop === 'hasOwnProperty') {\n"
-        "            throw new __omsError('overwriting hasOwnProperty on rpc.exports is forbidden');\n"
-        "          }\n"
-        "          obj[prop] = typeof val === 'function' ? __omsWrapFn(val) : val;\n"
-        "          return true;\n"
-        "        },\n"
-        "        defineProperty(obj, prop, desc) {\n"
-        "          if (prop === 'hasOwnProperty') {\n"
-        "            throw new __omsError('overwriting hasOwnProperty on rpc.exports is forbidden');\n"
-        "          }\n"
-        "          if (desc && typeof desc === 'object') {\n"
-        "            if ('get' in desc || 'set' in desc) {\n"
-        "              throw new __omsError('accessor properties on rpc.exports are forbidden');\n"
-        "            }\n"
-        "            if ('value' in desc && typeof desc.value === 'function') {\n"
-        "              const nextDesc = __omsObjectAssign(__omsObjectCreate(null), desc, { value: __omsWrapFn(desc.value) });\n"
-        "              return __omsReflectDefineProperty(obj, prop, nextDesc);\n"
-        "            }\n"
-        "          }\n"
-        "          return __omsReflectDefineProperty(obj, prop, desc);\n"
-        "        },\n"
-        "        setPrototypeOf() {\n"
-        "          throw new __omsError('mutating rpc.exports prototype is forbidden');\n"
-        "        },\n"
-        "      });\n"
-        "    }\n"
-        "    __omsDefineProperty(copy, 'hasOwnProperty', {\n"
-        "      enumerable: false,\n"
-        "      configurable: false,\n"
-        "      writable: false,\n"
-        "      value(key) { return __omsHasOwn.call(copy, key); },\n"
-        "    });\n"
-        "    return copy;\n"
-        "  }\n"
-        "  if (typeof rpc !== 'undefined' && rpc && typeof rpc === 'object') {\n"
-        "    let __omsCurrentExports = __omsWrapExports(rpc.exports || __omsObjectCreate(null));\n"
-        "    const __omsDesc = __omsGetOwnPropDesc(rpc, 'exports');\n"
-        "    if (!__omsDesc || __omsDesc.configurable !== false) {\n"
-        "      __omsDefineProperty(rpc, 'exports', {\n"
-        "        configurable: false,\n"
-        "        enumerable: true,\n"
-        "        get() { return __omsCurrentExports; },\n"
-        "        set(nextVal) { __omsCurrentExports = __omsWrapExports(nextVal); },\n"
-        "      });\n"
-        "    } else if (rpc.exports && typeof rpc.exports === 'object') {\n"
-        "      rpc.exports = __omsCurrentExports;\n"
-        "    }\n"
-        "  }\n"
-        "  (function() {\n"
+        r"""
+;(function(__omsGlobal) {
+  'use strict';
+  const __OMS_MAX_RPC_BYTES = __OMS_CAP__;
+  const __OMS_MAX_DEPTH = __OMS_DEPTH__;
+  const __OMS_MAX_NODES = __OMS_NODES__;
+  const __omsObjectCreate = Object.create;
+  const __omsDefineProperty = Object.defineProperty;
+  const __omsPreventExtensions = Object.preventExtensions;
+  const __omsSetProtoOf = Object.setPrototypeOf;
+  const __omsGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+  const __omsGetProtoOf = Object.getPrototypeOf;
+  const __omsHasOwn = Object.prototype.hasOwnProperty;
+  const __omsReflectApply = Reflect.apply;
+  const __omsReflectDefineProperty = Reflect.defineProperty;
+  const __omsArrayBuffer = ArrayBuffer;
+  const __omsArrayBufferProto = ArrayBuffer.prototype;
+  const __omsArrayBufferByteLength =
+    __omsGetOwnPropDesc(__omsArrayBufferProto, 'byteLength').get;
+  const __omsUint8Array = Uint8Array;
+  const __omsTypedArrayProto = __omsGetProtoOf(Uint8Array.prototype);
+  const __omsTypedArrayBuffer = __omsGetOwnPropDesc(__omsTypedArrayProto, 'buffer').get;
+  const __omsTypedArrayByteOffset =
+    __omsGetOwnPropDesc(__omsTypedArrayProto, 'byteOffset').get;
+  const __omsTypedArrayByteLength =
+    __omsGetOwnPropDesc(__omsTypedArrayProto, 'byteLength').get;
+  const __omsTypedArraySet = __omsTypedArrayProto.set;
+  const __omsDataViewProto = DataView.prototype;
+  const __omsDataViewBuffer = __omsGetOwnPropDesc(__omsDataViewProto, 'buffer').get;
+  const __omsDataViewByteOffset =
+    __omsGetOwnPropDesc(__omsDataViewProto, 'byteOffset').get;
+  const __omsDataViewByteLength =
+    __omsGetOwnPropDesc(__omsDataViewProto, 'byteLength').get;
+  const __omsError = Error;
+  const __omsSet = Set;
+  const __omsSetHas = Set.prototype.has;
+  const __omsSetAdd = Set.prototype.add;
+  const __omsSetDelete = Set.prototype.delete;
+  const __omsWeakMap = WeakMap;
+  const __omsWeakMapHas = WeakMap.prototype.has;
+  const __omsWeakMapGet = WeakMap.prototype.get;
+  const __omsWeakMapSet = WeakMap.prototype.set;
+  const __omsWeakSet = WeakSet;
+  const __omsWeakSetHas = WeakSet.prototype.has;
+  const __omsWeakSetAdd = WeakSet.prototype.add;
+  const __omsPromise = Promise;
+  const __omsNumberIsFinite = Number.isFinite;
+  const __omsString = String;
+  const __omsStringCharCodeAt = String.prototype.charCodeAt;
+  const __omsMathMax = Math.max;
+  const __omsMathFloor = Math.floor;
+  const __omsNativePointer = typeof NativePointer === 'function' ? NativePointer : null;
+  const __omsNativePointerToString =
+    __omsNativePointer && __omsNativePointer.prototype
+      ? __omsNativePointer.prototype.toString
+      : null;
+  const __omsProxy = typeof Proxy === 'function' ? Proxy : null;
+  const __omsSafeStates = new __omsWeakMap();
+  const __omsSafePromises = new __omsWeakSet();
+  const __omsWrappedFns = new __omsWeakSet();
+
+  function __omsUtf8Bounded(text, budget) {
+    if (text.length > budget) return budget + 1;
+    let bytes = 0;
+    for (let idx = 0; idx < text.length; idx++) {
+      const code = __omsStringCharCodeAt.call(text, idx);
+      if (code < 0x20) bytes += 6;
+      else if (code === 0x22 || code === 0x5c) bytes += 2;
+      else if (code <= 0x7f) bytes += 1;
+      else if (code <= 0x7ff) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && idx + 1 < text.length) {
+        const next = __omsStringCharCodeAt.call(text, idx + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          idx++;
+        } else {
+          bytes += 6;
+        }
+      } else if (code >= 0xd800 && code <= 0xdfff) bytes += 6;
+      else bytes += 3;
+      if (bytes > budget) return budget + 1;
+    }
+    return bytes;
+  }
+
+  function __omsDefineConst(target, key, value) {
+    const desc = __omsObjectCreate(null);
+    desc.value = value;
+    desc.writable = false;
+    desc.enumerable = false;
+    desc.configurable = false;
+    __omsDefineProperty(target, key, desc);
+  }
+
+  function __omsCopyBytes(buffer, byteOffset, byteLen) {
+    const copy = new __omsArrayBuffer(byteLen);
+    if (byteLen > 0) {
+      const dst = new __omsUint8Array(copy);
+      __omsTypedArraySet.call(
+        dst,
+        new __omsUint8Array(buffer, byteOffset, byteLen)
+      );
+    }
+    __omsDefineConst(copy, 'then', undefined);
+    __omsDefineConst(copy, 'toJSON', undefined);
+    return copy;
+  }
+
+  function __omsTryCopyBytes(item, depth, remaining, maxBytes) {
+    let byteLen;
+    let byteOffset = 0;
+    let buffer = item;
+    try {
+      byteLen = __omsArrayBufferByteLength.call(item);
+    } catch (_) {
+      byteLen = undefined;
+    }
+    if (byteLen === undefined) {
+      try {
+        byteLen = __omsDataViewByteLength.call(item);
+        byteOffset = __omsDataViewByteOffset.call(item);
+        buffer = __omsDataViewBuffer.call(item);
+      } catch (_) {
+        byteLen = undefined;
+      }
+    }
+    if (byteLen === undefined) {
+      try {
+        byteLen = __omsTypedArrayByteLength.call(item);
+        byteOffset = __omsTypedArrayByteOffset.call(item);
+        buffer = __omsTypedArrayBuffer.call(item);
+      } catch (_) {
+        return undefined;
+      }
+    }
+    if (depth > 0) {
+      throw new __omsError('rpc result nested byte buffer is rejected');
+    }
+    const cost = byteLen * 5 + 4;
+    if (cost > remaining) {
+      throw new __omsError('rpc result exceeded ' + maxBytes + ' byte cap');
+    }
+    return { value: __omsCopyBytes(buffer, byteOffset, byteLen), cost };
+  }
+
+  function __omsHardenPromise(promise) {
+    __omsDefineConst(promise, 'constructor', __omsPromise);
+    function safeThen(onFulfilled, onRejected) {
+      return __omsHardenPromise(new __omsPromise((resolve, reject) => {
+        (async () => {
+          let fulfilled = false;
+          let value;
+          let reason;
+          try {
+            value = await promise;
+            fulfilled = true;
+          } catch (err) {
+            reason = err;
+          }
+          if (fulfilled) {
+            if (typeof onFulfilled === 'function') {
+              try {
+                resolve(onFulfilled(value));
+              } catch (handlerErr) {
+                reject(handlerErr);
+              }
+            } else {
+              resolve(value);
+            }
+          } else if (typeof onRejected === 'function') {
+            try {
+              resolve(onRejected(reason));
+            } catch (handlerErr) {
+              reject(handlerErr);
+            }
+          } else {
+            reject(reason);
+          }
+        })();
+      }));
+    }
+    __omsDefineConst(promise, 'then', safeThen);
+    __omsDefineConst(promise, 'catch', function safeCatch(onRejected) {
+      return safeThen(undefined, onRejected);
+    });
+    return promise;
+  }
+
+  function __omsMakeStorage() {
+    const storage = [];
+    __omsSetProtoOf(storage, null);
+    return storage;
+  }
+
+  function __omsStore(storage, index, value) {
+    storage[index] = value;
+  }
+
+  function __omsMakeSafeHandle(kind) {
+    const state = __omsObjectCreate(null);
+    state.kind = kind;
+    state.entries = __omsMakeStorage();
+    state.count = 0;
+    const handle = __omsObjectCreate(null);
+    if (kind === 'object') {
+      __omsDefineConst(handle, 'set', function setSafeField(key, value) {
+        if (typeof key !== 'string') {
+          throw new __omsError('omsResult.object().set key must be a string');
+        }
+        if (state.count >= __OMS_MAX_NODES) {
+          throw new __omsError(
+            'safe result work count exceeded cap ' + __OMS_MAX_NODES
+          );
+        }
+        const entry = __omsObjectCreate(null);
+        entry.key = key;
+        entry.value = value;
+        __omsStore(state.entries, state.count++, entry);
+        return handle;
+      });
+    } else {
+      __omsDefineConst(handle, 'push', function pushSafeValue(value) {
+        if (state.count >= __OMS_MAX_NODES) {
+          throw new __omsError(
+            'safe result work count exceeded cap ' + __OMS_MAX_NODES
+          );
+        }
+        __omsStore(state.entries, state.count++, value);
+        return handle;
+      });
+    }
+    __omsDefineConst(handle, 'then', undefined);
+    __omsDefineConst(handle, 'toJSON', undefined);
+    __omsPreventExtensions(handle);
+    __omsWeakMapSet.call(__omsSafeStates, handle, state);
+    return handle;
+  }
+
+  function __omsPreparePromiseValue(value) {
+    if (
+      value === undefined ||
+      value === null ||
+      typeof value === 'boolean' ||
+      typeof value === 'number' ||
+      typeof value === 'string' ||
+      __omsWeakMapHas.call(__omsSafeStates, value)
+    ) {
+      return value;
+    }
+    if (typeof value === 'bigint') {
+      throw new __omsError('rpc result bigint is not JSON serializable');
+    }
+    const bytes = __omsTryCopyBytes(
+      value,
+      0,
+      __OMS_MAX_RPC_BYTES,
+      __OMS_MAX_RPC_BYTES
+    );
+    if (bytes !== undefined) return bytes.value;
+    if (__omsNativePointerToString !== null) {
+      try {
+        return __omsNativePointerToString.call(value);
+      } catch (_) {
+        // Not a NativePointer.
+      }
+    }
+    throw new __omsError(
+      'rpc result object form is unsupported; use omsResult.object(), ' +
+      'omsResult.array(), or byte buffers'
+    );
+  }
+
+  function __omsMakeSafePromise(executor) {
+    if (typeof executor !== 'function') {
+      throw new __omsError('omsResult.promise executor must be a function');
+    }
+    const promise = __omsHardenPromise(
+      new __omsPromise((resolve, reject) => {
+        executor(
+          (value) => {
+            try {
+              resolve(__omsPreparePromiseValue(value));
+            } catch (err) {
+              reject(err);
+            }
+          },
+          reject
+        );
+      })
+    );
+    __omsWeakSetAdd.call(__omsSafePromises, promise);
+    return promise;
+  }
+
+  const omsResult = __omsObjectCreate(null);
+  __omsDefineConst(omsResult, 'object', function safeObjectResult() {
+    return __omsMakeSafeHandle('object');
+  });
+  __omsDefineConst(omsResult, 'array', function safeArrayResult(length) {
+    const handle = __omsMakeSafeHandle('array');
+    if (length === undefined) return handle;
+    if (
+      typeof length !== 'number' ||
+      !__omsNumberIsFinite(length) ||
+      length < 0 ||
+      __omsMathFloor(length) !== length
+    ) {
+      throw new __omsError(
+        'omsResult.array length must be a non-negative integer'
+      );
+    }
+    if (length > __OMS_MAX_NODES) {
+      throw new __omsError(
+        'safe result work count exceeded cap ' + __OMS_MAX_NODES
+      );
+    }
+    for (let idx = 0; idx < length; idx++) handle.push(null);
+    return handle;
+  });
+  __omsDefineConst(omsResult, 'promise', __omsMakeSafePromise);
+  __omsDefineConst(omsResult, 'resolve', function safeResolvedResult(value) {
+    return __omsMakeSafePromise((resolve) => resolve(value));
+  });
+  __omsPreventExtensions(omsResult);
+  __omsDefineConst(__omsGlobal, 'omsResult', omsResult);
+
+  function __omsBoundResult(value, maxBytes) {
+    const state = {
+      remaining: maxBytes,
+      nodes: 0,
+      ancestors: new __omsSet()
+    };
+
+    function consume(cost) {
+      state.remaining -= cost;
+      if (state.remaining < 0) {
+        throw new __omsError(
+          'rpc result exceeded ' + maxBytes + ' byte cap'
+        );
+      }
+    }
+
+    function visit(item, depth) {
+      if (depth > __OMS_MAX_DEPTH) {
+        throw new __omsError(
+          'rpc result nesting depth exceeded cap ' + __OMS_MAX_DEPTH
+        );
+      }
+      state.nodes++;
+      if (state.nodes > __OMS_MAX_NODES) {
+        throw new __omsError(
+          'rpc result node count exceeded cap ' + __OMS_MAX_NODES
+        );
+      }
+      if (item === undefined || item === null) {
+        consume(4);
+        return null;
+      }
+      const kind = typeof item;
+      if (kind === 'boolean') {
+        consume(item ? 4 : 5);
+        return item;
+      }
+      if (kind === 'number') {
+        consume(
+          __omsNumberIsFinite(item) ? __omsString(item).length : 4
+        );
+        return item;
+      }
+      if (kind === 'bigint') {
+        throw new __omsError('rpc result bigint is not JSON serializable');
+      }
+      if (kind === 'string') {
+        const len = __omsUtf8Bounded(
+          item,
+          __omsMathMax(0, state.remaining - 2)
+        );
+        consume(len + 2);
+        return item;
+      }
+      if (kind === 'symbol' || kind === 'function') {
+        consume(4);
+        return null;
+      }
+
+      if (__omsWeakMapHas.call(__omsSafeStates, item)) {
+        if (__omsSetHas.call(state.ancestors, item)) {
+          throw new __omsError('rpc result contains circular reference');
+        }
+        const safeState = __omsWeakMapGet.call(__omsSafeStates, item);
+        __omsSetAdd.call(state.ancestors, item);
+        try {
+          consume(2);
+          if (safeState.kind === 'array') {
+            const out = [];
+            __omsSetProtoOf(out, null);
+            for (let idx = 0; idx < safeState.count; idx++) {
+              if (idx > 0) consume(1);
+              out[idx] = visit(safeState.entries[idx], depth + 1);
+            }
+            return out;
+          }
+          const out = __omsObjectCreate(null);
+          for (let idx = 0; idx < safeState.count; idx++) {
+            if (idx > 0) consume(1);
+            const entry = safeState.entries[idx];
+            const keyBytes = __omsUtf8Bounded(
+              entry.key,
+              __omsMathMax(0, state.remaining - 3)
+            );
+            consume(keyBytes + 3);
+            out[entry.key] = visit(entry.value, depth + 1);
+          }
+          return out;
+        } finally {
+          __omsSetDelete.call(state.ancestors, item);
+        }
+      }
+
+      const bytes = __omsTryCopyBytes(
+        item,
+        depth,
+        state.remaining,
+        maxBytes
+      );
+      if (bytes !== undefined) {
+        consume(bytes.cost);
+        return bytes.value;
+      }
+      if (__omsNativePointerToString !== null) {
+        try {
+          const ptrText = __omsNativePointerToString.call(item);
+          consume(ptrText.length + 2);
+          return ptrText;
+        } catch (_) {
+          // Not a NativePointer.
+        }
+      }
+      throw new __omsError(
+        'rpc result object form is unsupported; use omsResult.object(), ' +
+        'omsResult.array(), or byte buffers'
+      );
+    }
+
+    return visit(value, 0);
+  }
+
+  function __omsBoundSafePromise(promise, maxBytes) {
+    return __omsHardenPromise(
+      new __omsPromise((resolve, reject) => {
+        (async () => {
+          try {
+            resolve(__omsBoundResult(await promise, maxBytes));
+          } catch (err) {
+            reject(err);
+          }
+        })();
+      })
+    );
+  }
+
+  function __omsWrapFn(fn) {
+    if (__omsWeakSetHas.call(__omsWrappedFns, fn)) return fn;
+    const wrapped = function __omsBoundedRpc(...args) {
+      const out = __omsReflectApply(fn, this, args);
+      if (__omsWeakSetHas.call(__omsSafePromises, out)) {
+        return __omsBoundSafePromise(out, __OMS_MAX_RPC_BYTES);
+      }
+      return __omsBoundResult(out, __OMS_MAX_RPC_BYTES);
+    };
+    __omsWeakSetAdd.call(__omsWrappedFns, wrapped);
+    return wrapped;
+  }
+
+  if (typeof rpc !== 'undefined' && rpc && typeof rpc === 'object') {
+    const exportsTarget = __omsObjectCreate(null);
+    __omsDefineConst(
+      exportsTarget,
+      'hasOwnProperty',
+      function safeHasOwnProperty(key) {
+        return __omsHasOwn.call(exportsTarget, key);
+      }
+    );
+    if (__omsProxy === null) {
+      throw new __omsError('Proxy support is required for bounded rpc.exports');
+    }
+    const exportsProxy = new __omsProxy(exportsTarget, {
+      set(target, prop, value) {
+        if (prop === 'hasOwnProperty') {
+          throw new __omsError(
+            'overwriting hasOwnProperty on rpc.exports is forbidden'
+          );
+        }
+        if (typeof prop !== 'string') {
+          throw new __omsError('rpc.exports keys must be strings');
+        }
+        return __omsReflectDefineProperty(target, prop, {
+          value: typeof value === 'function' ? __omsWrapFn(value) : value,
+          enumerable: true,
+          configurable: true,
+          writable: true
+        });
+      },
+      defineProperty(target, prop, desc) {
+        if (prop === 'hasOwnProperty') {
+          throw new __omsError(
+            'overwriting hasOwnProperty on rpc.exports is forbidden'
+          );
+        }
+        if (typeof prop !== 'string') {
+          throw new __omsError('rpc.exports keys must be strings');
+        }
+        if ('get' in desc || 'set' in desc) {
+          throw new __omsError(
+            'accessor properties on rpc.exports are forbidden'
+          );
+        }
+        const nextDesc = __omsObjectCreate(null);
+        nextDesc.value =
+          typeof desc.value === 'function'
+            ? __omsWrapFn(desc.value)
+            : desc.value;
+        nextDesc.enumerable = desc.enumerable === true;
+        nextDesc.configurable = desc.configurable !== false;
+        nextDesc.writable = desc.writable !== false;
+        return __omsReflectDefineProperty(target, prop, nextDesc);
+      },
+      setPrototypeOf() {
+        throw new __omsError('mutating rpc.exports prototype is forbidden');
+      }
+    });
+    __omsDefineProperty(rpc, 'exports', {
+      configurable: false,
+      enumerable: true,
+      get() {
+        return exportsProxy;
+      },
+      set(nextValue) {
+        if (nextValue !== exportsProxy) {
+          throw new __omsError(
+            'assigning rpc.exports objects is forbidden; ' +
+            'register methods with rpc.exports.name = function'
+          );
+        }
+      }
+    });
+  }
+
+  (function() {
+"""
+        .replace("__OMS_CAP__", str(cap))
+        .replace("__OMS_DEPTH__", str(HARD_MAX_RESULT_DEPTH))
+        .replace("__OMS_NODES__", str(HARD_MAX_RESULT_NODES))
     )
-    postlude = (
-        "\n  }).call(__omsGlobal);\n"
-        "  if (typeof rpc !== 'undefined' && rpc && rpc.exports && typeof rpc.exports === 'object') {\n"
-        "    rpc.exports = __omsWrapExports(rpc.exports);\n"
-        "  }\n"
-        "})(typeof globalThis !== 'undefined' ? globalThis : this);\n"
-    )
+    postlude = r"""
+  }).call(__omsGlobal);
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+"""
     return prelude + source + postlude

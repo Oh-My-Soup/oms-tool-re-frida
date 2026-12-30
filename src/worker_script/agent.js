@@ -15,17 +15,15 @@ const MAX_RESULT_DEPTH = 32;
 const MAX_RESULT_NODES = 4096;
 
 // Capture clean built-in intrinsics BEFORE any user `eval` can tamper with globals or prototypes.
-const _ArrayIsArray = Array.isArray;
 const _ArrayProto = Array.prototype;
-const _ObjectKeys = Object.keys;
 const _ObjectCreate = Object.create;
-const _ObjectProto = Object.prototype;
 const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectPreventExtensions = Object.preventExtensions;
+const _ObjectSetProtoOf = Object.setPrototypeOf;
 const _ObjectGetOwnPropDesc = Object.getOwnPropertyDescriptor;
 const _ObjectGetProtoOf = Object.getPrototypeOf;
 const _ArrayBuffer = ArrayBuffer;
 const _ArrayBufferProto = ArrayBuffer.prototype;
-const _ArrayBufferIsView = ArrayBuffer.isView;
 const _ArrayBufferByteLength = _ObjectGetOwnPropDesc(_ArrayBufferProto, 'byteLength').get;
 const _Uint8Array = Uint8Array;
 const _TypedArrayProto = _ObjectGetProtoOf(Uint8Array.prototype);
@@ -37,14 +35,19 @@ const _DataViewProto = DataView.prototype;
 const _DataViewBuffer = _ObjectGetOwnPropDesc(_DataViewProto, 'buffer').get;
 const _DataViewByteOffset = _ObjectGetOwnPropDesc(_DataViewProto, 'byteOffset').get;
 const _DataViewByteLength = _ObjectGetOwnPropDesc(_DataViewProto, 'byteLength').get;
-const _Date = Date;
-const _DateToISOString = Date.prototype.toISOString;
 const _Error = Error;
 const _Map = Map;
 const _Set = Set;
 const _SetHas = Set.prototype.has;
 const _SetAdd = Set.prototype.add;
 const _SetDelete = Set.prototype.delete;
+const _WeakMap = WeakMap;
+const _WeakMapHas = WeakMap.prototype.has;
+const _WeakMapGet = WeakMap.prototype.get;
+const _WeakMapSet = WeakMap.prototype.set;
+const _WeakSet = WeakSet;
+const _WeakSetHas = WeakSet.prototype.has;
+const _WeakSetAdd = WeakSet.prototype.add;
 const _Promise = Promise;
 const _Number = Number;
 const _NumberIsFinite = Number.isFinite;
@@ -53,7 +56,6 @@ const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _String = String;
 const _StringCharCodeAt = String.prototype.charCodeAt;
-const _StringSlice = String.prototype.slice;
 const _BigInt = typeof BigInt === 'function' ? BigInt : null;
 const _BigIntToString = typeof BigInt === 'function' ? BigInt.prototype.toString : null;
 const _NativePointer = typeof NativePointer === 'function' ? NativePointer : null;
@@ -94,16 +96,6 @@ function utf8ByteLenBounded(text, budget) {
   return bytes;
 }
 
-function hasPrototype(val, targetProto) {
-  let cursor = _ObjectGetProtoOf(val);
-  let hops = 0;
-  while (cursor !== null && cursor !== undefined) {
-    if (cursor === targetProto) return true;
-    if (++hops >= 32) return false;
-    cursor = _ObjectGetProtoOf(cursor);
-  }
-  return false;
-}
 
 function copyArrayBufferBytes(buf, byteOffset, byteLen) {
   const copy = new _ArrayBuffer(byteLen);
@@ -111,14 +103,11 @@ function copyArrayBufferBytes(buf, byteOffset, byteLen) {
     const dst = new _Uint8Array(copy);
     _TypedArraySet.call(dst, new _Uint8Array(buf, byteOffset, byteLen));
   }
+  defineConstProp(copy, 'then', undefined);
+  defineConstProp(copy, 'toJSON', undefined);
   return copy;
 }
 
-const _arrayElemDesc = _ObjectCreate(null);
-_arrayElemDesc.value = undefined;
-_arrayElemDesc.enumerable = true;
-_arrayElemDesc.writable = true;
-_arrayElemDesc.configurable = true;
 
 function defineConstProp(target, key, value) {
   const desc = _ObjectCreate(null);
@@ -174,17 +163,175 @@ function hardenPromise(promise) {
   return promise;
 }
 
-function boundThenable(thenable, cap) {
+const safeResultStates = new _WeakMap();
+const safeResultPromises = new _WeakSet();
+
+function makeSafeStorage() {
+  const storage = [];
+  _ObjectSetProtoOf(storage, null);
+  return storage;
+}
+
+function storeSafeEntry(storage, index, value) {
+  storage[index] = value;
+}
+
+function makeSafeResultHandle(kind) {
+  const state = _ObjectCreate(null);
+  state.kind = kind;
+  state.entries = makeSafeStorage();
+  state.count = 0;
+  const handle = _ObjectCreate(null);
+  if (kind === 'object') {
+    defineConstProp(handle, 'set', function setSafeResultField(key, value) {
+      if (typeof key !== 'string') {
+        throw new _Error('omsResult.object().set key must be a string');
+      }
+      if (state.count >= MAX_RESULT_NODES) {
+        throw new _Error(`safe result work count exceeded cap ${MAX_RESULT_NODES}`);
+      }
+      const entry = _ObjectCreate(null);
+      entry.key = key;
+      entry.value = value;
+      storeSafeEntry(state.entries, state.count++, entry);
+      return handle;
+    });
+  } else {
+    defineConstProp(handle, 'push', function pushSafeResultValue(value) {
+      if (state.count >= MAX_RESULT_NODES) {
+        throw new _Error(`safe result work count exceeded cap ${MAX_RESULT_NODES}`);
+      }
+      storeSafeEntry(state.entries, state.count++, value);
+      return handle;
+    });
+  }
+  defineConstProp(handle, 'then', undefined);
+  defineConstProp(handle, 'toJSON', undefined);
+  _ObjectPreventExtensions(handle);
+  _WeakMapSet.call(safeResultStates, handle, state);
+  return handle;
+}
+
+function tryCopyByteResult(item, depth, remaining, maxBytes, label) {
+  let byteLen;
+  let byteOffset = 0;
+  let buffer = item;
+  try {
+    byteLen = _ArrayBufferByteLength.call(item);
+  } catch (_) {
+    byteLen = undefined;
+  }
+  if (byteLen === undefined) {
+    try {
+      byteLen = _DataViewByteLength.call(item);
+      byteOffset = _DataViewByteOffset.call(item);
+      buffer = _DataViewBuffer.call(item);
+    } catch (_) {
+      byteLen = undefined;
+    }
+  }
+  if (byteLen === undefined) {
+    try {
+      byteLen = _TypedArrayByteLength.call(item);
+      byteOffset = _TypedArrayByteOffset.call(item);
+      buffer = _TypedArrayBuffer.call(item);
+    } catch (_) {
+      return undefined;
+    }
+  }
+  if (depth > 0) {
+    throw new _Error(`${label} nested byte buffer is rejected`);
+  }
+  const cost = byteLen * 5 + 4;
+  if (cost > remaining) {
+    throw new _Error(`${label} exceeded ${maxBytes} byte cap`);
+  }
+  return { value: copyArrayBufferBytes(buffer, byteOffset, byteLen), cost };
+}
+
+function prepareSafePromiseValue(value, label) {
+  if (
+    value === undefined ||
+    value === null ||
+    typeof value === 'boolean' ||
+    typeof value === 'number' ||
+    typeof value === 'string' ||
+    typeof value === 'bigint' ||
+    _WeakMapHas.call(safeResultStates, value)
+  ) {
+    return value;
+  }
+  const bytes = tryCopyByteResult(value, 0, MAX_EVAL_RESULT_BYTES, MAX_EVAL_RESULT_BYTES, label);
+  if (bytes !== undefined) return bytes.value;
+  if (_NativePointerToString !== null) {
+    try {
+      return _NativePointerToString.call(value);
+    } catch (_) {
+      // Not a NativePointer.
+    }
+  }
+  throw new _Error(
+    `${label} object form is unsupported; use omsResult.object(), omsResult.array(), or byte buffers`
+  );
+}
+
+function makeSafeResultPromise(executor) {
+  if (typeof executor !== 'function') {
+    throw new _Error('omsResult.promise executor must be a function');
+  }
+  const promise = hardenPromise(
+    new _Promise((resolve, reject) => {
+      executor(
+        (value) => {
+          try {
+            resolve(prepareSafePromiseValue(value, 'eval result'));
+          } catch (err) {
+            reject(err);
+          }
+        },
+        reject
+      );
+    })
+  );
+  _WeakSetAdd.call(safeResultPromises, promise);
+  return promise;
+}
+
+const omsResult = _ObjectCreate(null);
+defineConstProp(omsResult, 'object', function safeObjectResult() {
+  return makeSafeResultHandle('object');
+});
+defineConstProp(omsResult, 'array', function safeArrayResult(length) {
+  const handle = makeSafeResultHandle('array');
+  if (length === undefined) return handle;
+  if (
+    typeof length !== 'number' ||
+    !_NumberIsFinite(length) ||
+    length < 0 ||
+    _MathFloor(length) !== length
+  ) {
+    throw new _Error('omsResult.array length must be a non-negative integer');
+  }
+  if (length > MAX_RESULT_NODES) {
+    throw new _Error(`safe result work count exceeded cap ${MAX_RESULT_NODES}`);
+  }
+  for (let idx = 0; idx < length; idx++) handle.push(null);
+  return handle;
+});
+defineConstProp(omsResult, 'promise', makeSafeResultPromise);
+defineConstProp(omsResult, 'resolve', function safeResolvedResult(value) {
+  return makeSafeResultPromise((resolve) => resolve(value));
+});
+_ObjectPreventExtensions(omsResult);
+defineConstProp(globalThis, 'omsResult', omsResult);
+
+function boundSafePromise(promise, cap) {
   return hardenPromise(
     new _Promise((resolve, reject) => {
       (async () => {
         try {
-          const resolved = await thenable;
-          const validated = measureAndValidateResult(resolved, cap);
-          if (isSafeThenable(validated, 'eval result')) {
-            throw new _Error('eval result resolved to a thenable object');
-          }
-          resolve(validated);
+          const resolved = await promise;
+          resolve(measureAndValidateResult(resolved, cap));
         } catch (err) {
           reject(err);
         }
@@ -193,50 +340,8 @@ function boundThenable(thenable, cap) {
   );
 }
 
-function lookupPropDescriptor(obj, key, label) {
-  let cursor = obj;
-  let hops = 0;
-  while (cursor !== null && cursor !== undefined) {
-    if (hops >= 32) {
-      throw new _Error(`${label} prototype chain depth exceeded cap 32`);
-    }
-    const desc = _ObjectGetOwnPropDesc(cursor, key);
-    if (desc !== undefined) {
-      return desc;
-    }
-    cursor = _ObjectGetProtoOf(cursor);
-    hops++;
-  }
-  return undefined;
-}
-
-function hasToJsonProperty(obj) {
-  const desc = lookupPropDescriptor(obj, 'toJSON', 'eval result');
-  return desc !== undefined && ('get' in desc || 'set' in desc || typeof desc.value === 'function');
-}
-
-function isSafeThenable(value, label) {
-  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
-    return false;
-  }
-  const desc = lookupPropDescriptor(value, 'then', label);
-  if (desc === undefined) {
-    return false;
-  }
-  if ('get' in desc || 'set' in desc) {
-    throw new _Error(`${label} with accessor then property is rejected to prevent lazy unbounded allocation`);
-  }
-  return typeof desc.value === 'function';
-}
-
 function measureAndValidateResult(value, maxBytes) {
   const state = { remaining: maxBytes, nodes: 0, ancestors: new _Set() };
-  const standardProtos =
-    _ObjectGetProtoOf(_ArrayProto) === _ObjectProto && _ObjectGetProtoOf(_ObjectProto) === null;
-  let arrayProtoHasToJson = -1;
-  let objectProtoHasToJson = -1;
-  let producedArray = false;
-  let producedArrayBuffer = false;
 
   function consume(cost) {
     state.remaining -= cost;
@@ -285,178 +390,58 @@ function measureAndValidateResult(value, maxBytes) {
       consume(4);
       return null;
     }
-    const proto = _ObjectGetProtoOf(item);
-    const isStdArrayProto = standardProtos && proto === _ArrayProto;
-    const isStdObjectProto = standardProtos && proto === _ObjectProto;
-    if (!isStdArrayProto && !isStdObjectProto) {
-      if (item instanceof _Date) {
-        const iso = _DateToISOString.call(item);
-        consume(iso.length + 2);
-        return iso;
+
+    if (_WeakMapHas.call(safeResultStates, item)) {
+      if (_SetHas.call(state.ancestors, item)) {
+        throw new _Error('eval result contains circular reference');
       }
-      if (_NativePointer !== null && item instanceof _NativePointer) {
-        const ptrText = _NativePointerToString ? _NativePointerToString.call(item) : _String(item);
-        consume(ptrText.length + 2);
-        return ptrText;
-      }
-    }
-    if (isStdArrayProto) {
-      const ownToJson = _ObjectGetOwnPropDesc(item, 'toJSON');
-      if (
-        ownToJson !== undefined
-          ? 'get' in ownToJson || 'set' in ownToJson || typeof ownToJson.value === 'function'
-          : (arrayProtoHasToJson === -1
-              ? (arrayProtoHasToJson = hasToJsonProperty(_ArrayProto) ? 1 : 0)
-              : arrayProtoHasToJson) === 1
-      ) {
-        throw new _Error('eval result with custom toJSON is rejected to prevent unbounded serialization');
-      }
-    } else if (isStdObjectProto) {
-      const ownToJson = _ObjectGetOwnPropDesc(item, 'toJSON');
-      if (
-        ownToJson !== undefined
-          ? 'get' in ownToJson || 'set' in ownToJson || typeof ownToJson.value === 'function'
-          : (objectProtoHasToJson === -1
-              ? (objectProtoHasToJson = hasToJsonProperty(_ObjectProto) ? 1 : 0)
-              : objectProtoHasToJson) === 1
-      ) {
-        throw new _Error('eval result with custom toJSON is rejected to prevent unbounded serialization');
-      }
-    } else if (hasToJsonProperty(item)) {
-      throw new _Error('eval result with custom toJSON is rejected to prevent unbounded serialization');
-    }
-    if (_SetHas.call(state.ancestors, item)) {
-      throw new _Error('eval result contains circular reference');
-    }
-    if (_ArrayIsArray(item)) {
-      const arrLen = item.length;
-      if (typeof arrLen !== 'number' || arrLen < 0 || arrLen > MAX_RESULT_NODES || arrLen > state.remaining) {
-        throw new _Error(`eval result exceeded ${maxBytes} byte cap`);
-      }
+      const safeState = _WeakMapGet.call(safeResultStates, item);
       _SetAdd.call(state.ancestors, item);
       try {
         consume(2);
-        producedArray = true;
-        const out = [];
-        for (let idx = 0; idx < arrLen; idx++) {
-          if (idx > 0) consume(1);
-          const elemDesc = _ObjectGetOwnPropDesc(item, idx);
-          if (elemDesc !== undefined && ('get' in elemDesc || 'set' in elemDesc)) {
-            throw new _Error('eval result with accessor property is rejected to prevent lazy unbounded allocation');
+        if (safeState.kind === 'array') {
+          const out = [];
+          _ObjectSetProtoOf(out, null);
+          for (let idx = 0; idx < safeState.count; idx++) {
+            if (idx > 0) consume(1);
+            out[idx] = visit(safeState.entries[idx], depth + 1);
           }
-          const elemVal = elemDesc !== undefined ? elemDesc.value : undefined;
-          const visited = visit(elemVal, depth + 1);
-          _arrayElemDesc.value = visited;
-          _ObjectDefineProperty(out, idx, _arrayElemDesc);
-          _arrayElemDesc.value = undefined;
+          return out;
+        }
+        const out = _ObjectCreate(null);
+        for (let idx = 0; idx < safeState.count; idx++) {
+          if (idx > 0) consume(1);
+          const entry = safeState.entries[idx];
+          const keyBytes = utf8ByteLenBounded(entry.key, _MathMax(0, state.remaining - 3));
+          consume(keyBytes + 3);
+          out[entry.key] = visit(entry.value, depth + 1);
         }
         return out;
       } finally {
-        _arrayElemDesc.value = undefined;
         _SetDelete.call(state.ancestors, item);
       }
     }
-    if (hasPrototype(item, _ArrayBufferProto)) {
-      if (depth > 0) {
-        throw new _Error('eval result nested ArrayBuffer is rejected to prevent unbounded JSON expansion');
-      }
-      const byteLen = _ArrayBufferByteLength.call(item);
-      const cost = byteLen * 5 + 4;
-      if (cost > state.remaining) {
-        throw new _Error(`eval result exceeded ${maxBytes} byte cap`);
-      }
-      consume(cost);
-      producedArrayBuffer = true;
-      return copyArrayBufferBytes(item, 0, byteLen);
+
+    const bytes = tryCopyByteResult(item, depth, state.remaining, maxBytes, 'eval result');
+    if (bytes !== undefined) {
+      consume(bytes.cost);
+      return bytes.value;
     }
-    if (_ArrayBufferIsView(item)) {
-      if (depth > 0) {
-        throw new _Error('eval result nested TypedArray/DataView is rejected to prevent unbounded JSON expansion');
+    if (_NativePointerToString !== null) {
+      try {
+        const ptrText = _NativePointerToString.call(item);
+        consume(ptrText.length + 2);
+        return ptrText;
+      } catch (_) {
+        // Not a NativePointer.
       }
-      const isDv = hasPrototype(item, _DataViewProto);
-      const byteLen = isDv ? _DataViewByteLength.call(item) : _TypedArrayByteLength.call(item);
-      const byteOffset = isDv ? _DataViewByteOffset.call(item) : _TypedArrayByteOffset.call(item);
-      const buf = isDv ? _DataViewBuffer.call(item) : _TypedArrayBuffer.call(item);
-      const cost = byteLen * 5 + 4;
-      if (cost > state.remaining) {
-        throw new _Error(`eval result exceeded ${maxBytes} byte cap`);
-      }
-      consume(cost);
-      producedArrayBuffer = true;
-      return copyArrayBufferBytes(buf, byteOffset, byteLen);
     }
-    if (item instanceof _Error) {
-      const nameDesc = lookupPropDescriptor(item, 'name', 'eval result');
-      if (nameDesc !== undefined && ('get' in nameDesc || 'set' in nameDesc)) {
-        throw new _Error('eval result with accessor property is rejected to prevent lazy unbounded allocation');
-      }
-      const msgDesc = lookupPropDescriptor(item, 'message', 'eval result');
-      if (msgDesc !== undefined && ('get' in msgDesc || 'set' in msgDesc)) {
-        throw new _Error('eval result with accessor property is rejected to prevent lazy unbounded allocation');
-      }
-      const rawName = nameDesc !== undefined ? nameDesc.value : 'Error';
-      const rawMsg = msgDesc !== undefined ? msgDesc.value : 'Error';
-      const errName = typeof rawName === 'string' ? _StringSlice.call(rawName, 0, 128) : 'Error';
-      const msg = typeof rawMsg === 'string' ? rawMsg : 'Error';
-      const nameBytes = utf8ByteLenBounded(errName, _MathMax(0, state.remaining - 24));
-      consume(nameBytes + 12);
-      const msgBytes = utf8ByteLenBounded(msg, _MathMax(0, state.remaining - 12));
-      consume(msgBytes + 12);
-      const errOut = _ObjectCreate(null);
-      errOut.name = errName;
-      errOut.message = msg;
-      return errOut;
-    }
-    if (item instanceof _Map || item instanceof _Set) {
-      throw new _Error('eval result Map/Set must be converted to a bounded plain array or object');
-    }
-    const keys = _ObjectKeys(item);
-    if (keys.length > MAX_RESULT_NODES || keys.length * 4 > state.remaining) {
-      throw new _Error(`eval result exceeded ${maxBytes} byte cap`);
-    }
-    _SetAdd.call(state.ancestors, item);
-    try {
-      consume(2);
-      const out = _ObjectCreate(null);
-      for (let idx = 0; idx < keys.length; idx++) {
-        if (idx > 0) consume(1);
-        const key = keys[idx];
-        const keyBytes = utf8ByteLenBounded(key, _MathMax(0, state.remaining - 3));
-        consume(keyBytes + 3);
-        const propDesc = _ObjectGetOwnPropDesc(item, key);
-        if (propDesc !== undefined && ('get' in propDesc || 'set' in propDesc)) {
-          throw new _Error('eval result with accessor property is rejected to prevent lazy unbounded allocation');
-        }
-        const propVal = propDesc !== undefined ? propDesc.value : undefined;
-        if (typeof propVal === 'undefined' || typeof propVal === 'function' || typeof propVal === 'symbol') {
-          continue;
-        }
-        out[key] = visit(propVal, depth + 1);
-      }
-      return out;
-    } finally {
-      _SetDelete.call(state.ancestors, item);
-    }
+    throw new _Error(
+      'eval result object form is unsupported; use omsResult.object(), omsResult.array(), or byte buffers'
+    );
   }
 
-  const validated = visit(value, 0);
-  if (producedArray) {
-    if (hasToJsonProperty(_ArrayProto)) {
-      throw new _Error('eval result with custom toJSON is rejected to prevent unbounded serialization');
-    }
-    if (isSafeThenable(_ArrayProto, 'eval result')) {
-      throw new _Error('eval result with callable then property is rejected to prevent lazy unbounded allocation');
-    }
-  }
-  if (producedArrayBuffer) {
-    if (hasToJsonProperty(_ArrayBufferProto)) {
-      throw new _Error('eval result with custom toJSON is rejected to prevent unbounded serialization');
-    }
-    if (isSafeThenable(_ArrayBufferProto, 'eval result')) {
-      throw new _Error('eval result with callable then property is rejected to prevent lazy unbounded allocation');
-    }
-  }
-  return validated;
+  return visit(value, 0);
 }
 
 function clampLimit(limit, hardCap) {
@@ -786,8 +771,8 @@ rpc.exports = {
         ? _MathMin(_MathFloor(requested), MAX_EVAL_RESULT_BYTES)
         : MAX_EVAL_RESULT_BYTES;
     const result = (0, eval)(source);
-    if (isSafeThenable(result, 'eval result')) {
-      return boundThenable(result, cap);
+    if (_WeakSetHas.call(safeResultPromises, result)) {
+      return boundSafePromise(result, cap);
     }
     return measureAndValidateResult(result, cap);
   },
